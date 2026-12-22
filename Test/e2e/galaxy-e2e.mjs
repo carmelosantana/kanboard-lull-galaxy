@@ -203,39 +203,54 @@ for (const [view, t] of [['desktop', 'light'], ['desktop', 'dark'], ['phone', 'l
   theme(t);
   const { ctx, page } = await context(view);
   await login(page, 'robin.e2e', PASSWORD);
-  await step(`[${view} ${t}] settings page`, page, async () => {
+  await step(`[${view} ${t}] settings page and the Galaxy card in the picker`, page, async () => {
     await page.goto(settingsUrl(robin));
     const s = await shot(page, `settings-${view}-${t}`);
-    return s.webp;
+    const card = page.locator('label:has(input[name="lull_saver"][value="galaxy"])');
+    await card.scrollIntoViewIfNeeded();
+    await card.locator('img').evaluate((el) => { el.loading = 'eager'; return el.decode().catch(() => {}); });
+    const c = await shot(page, `picker-galaxy-${view}-${t}`, card);
+    check(c.lit > 0.05, `the card looks empty (${(c.lit * 100).toFixed(1)} % lit)`);
+    return `${s.webp}; ${c.webp}`;
   });
   await step(`[${view} ${t}] Galaxy runs full-screen and dismisses`, page, () => previewGalaxy(page, `overlay-${view}-${t}`));
   await ctx.close();
 }
 
-// -- 3. Reduced motion ------------------------------------------------------------
+// -- 3. Reduced motion -------------------------------------------------------------
+// The contract's test: with reduced motion the frame changes at most half as much as in normal
+// mode. Both runs open Galaxy the same way and compare two shots taken two seconds apart.
+async function motionOver2s(reducedMotion, name) {
+  const { ctx, page } = await context('desktop', { reducedMotion });
+  await login(page, 'robin.e2e', PASSWORD);
+  await page.goto(settingsUrl(robin));
+  await page.check('input[name="lull_saver"][value="galaxy"]');
+  await page.click('[data-lull-preview-selected]');
+  check(await waitState(page, ['running', 'fallback']) === 'running', 'not running');
+  await page.waitForTimeout(2000);
+  const overlay = page.locator('.lull-overlay');
+  const a = join(OUT, `${name}-a.png`), b = join(OUT, `${name}-b.png`);
+  await overlay.screenshot({ path: a });
+  await page.waitForTimeout(2000);
+  await overlay.screenshot({ path: b });
+  const pic = await shot(page, name, overlay);
+  await page.keyboard.press('Escape');
+  await ctx.close();
+  // Mean absolute pixel difference, 0 (identical) to 1.
+  const r = spawnSync('compare', ['-metric', 'MAE', a, b, 'null:'], { encoding: 'utf8' });
+  rmSync(a); rmSync(b);
+  const mae = Number.parseFloat((r.stderr.match(/\(([0-9.e-]+)\)/) || [])[1]);
+  check(Number.isFinite(mae), `compare said ${r.stderr}`);
+  return { mae, webp: pic.webp };
+}
 theme('dark');
 {
-  const { ctx, page } = await context('desktop', { reducedMotion: 'reduce' });
-  await login(page, 'robin.e2e', PASSWORD);
-  await step('[reduced motion] Galaxy runs and holds still', page, async () => {
-    await page.goto(settingsUrl(robin));
-    await page.check('input[name="lull_saver"][value="galaxy"]');
-    await page.click('[data-lull-preview-selected]');
-    check(await waitState(page, ['running', 'fallback']) === 'running', 'not running');
-    await page.waitForTimeout(2000);
-    const overlay = page.locator('.lull-overlay');
-    const a = join(OUT, 'rm-a.png'), b = join(OUT, 'rm-b.png');
-    await overlay.screenshot({ path: a });
-    await page.waitForTimeout(2000);
-    await overlay.screenshot({ path: b });
-    const pic = await shot(page, 'overlay-reduced-motion', overlay);
-    await page.keyboard.press('Escape');
-    // Two seconds apart, a still camera and a crawling disk change only a sliver of pixels.
-    const r = spawnSync('compare', ['-metric', 'AE', '-fuzz', '3%', a, b, 'null:'], { encoding: 'utf8' });
-    const changed = Number.parseFloat(r.stderr) / (VIEWS.desktop.viewport.width * VIEWS.desktop.viewport.height);
-    rmSync(a); rmSync(b);
-    check(changed < 0.02, `${(changed * 100).toFixed(2)} % of pixels changed over 2 s`);
-    return `${(changed * 100).toFixed(2)} % of pixels changed by more than 3 % over 2 s; ${pic.webp}`;
+  const { ctx, page } = await context('desktop');
+  await step('[reduced motion] Galaxy moves at most half as much as in normal mode', page, async () => {
+    const normal = await motionOver2s('no-preference', 'overlay-motion-normal');
+    const calm = await motionOver2s('reduce', 'overlay-reduced-motion');
+    check(calm.mae <= normal.mae / 2, `reduced ${calm.mae} vs normal ${normal.mae}`);
+    return `mean pixel change over 2 s: reduced ${calm.mae.toFixed(5)}, normal ${normal.mae.toFixed(5)} (${(100 * calm.mae / normal.mae).toFixed(0)} %); ${calm.webp}`;
   });
   await ctx.close();
 }
