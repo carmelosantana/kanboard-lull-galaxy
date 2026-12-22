@@ -10,7 +10,7 @@ import { QUALITY, hashFloats } from '../../Assets/js/gen.js';
 function trackedThree() {
   const made = [];
   const T = { ...REAL };
-  for (const name of ['BufferGeometry', 'PlaneGeometry', 'ShaderMaterial', 'RawShaderMaterial', 'PointsMaterial',
+  for (const name of ['BufferGeometry', 'PlaneGeometry', 'CircleGeometry', 'ShaderMaterial', 'RawShaderMaterial', 'PointsMaterial',
     'MeshBasicMaterial', 'WebGLRenderTarget', 'Texture', 'DataTexture', 'CanvasTexture']) {
     const Base = REAL[name];
     T[name] = class extends Base {
@@ -52,6 +52,11 @@ function trackedThree() {
       this.lastScene = scene;
       this.lastCamera = camera;
       scene.traverseVisible(o => { if (o.isPoints || o.isMesh) this.info.render.calls++; });
+    }
+    compileAsync(scene, camera) {
+      this.compiled = this.compiled ?? new Set();
+      scene.traverse(o => { if (o.material) this.compiled.add(o.material); });
+      return Promise.resolve(scene);
     }
     dispose() { this.disposed = true; }
   };
@@ -102,19 +107,34 @@ function starsOf(scene) {
   return found;
 }
 
-test('the module exports the galaxy saver and an instance has the contract methods', () => {
+test('the module exports the galaxy saver and an instance has the contract methods', async () => {
   assert.equal(saver.id, 'galaxy');
   assert.equal(typeof saver.create, 'function');
   const { ctx } = makeCtx();
-  const s = saver.create(canvas(), ctx);
+  const s = await saver.create(canvas(), ctx);
   for (const m of ['start', 'stop', 'resize', 'dispose']) assert.equal(typeof s[m], 'function', m);
   s.dispose();
 });
 
-test('quality sets the star count, and only medium and high post-process', () => {
+// The first frame would otherwise stall while every shader compiles: create() does it up front.
+test('create resolves only after every material has compiled', async () => {
+  for (const quality of ['low', 'high']) {
+    const { ctx, made, renderers } = makeCtx({ quality });
+    const pending = saver.create(canvas(), ctx);
+    assert.ok(pending instanceof Promise, 'create returns a Promise');
+    const s = await pending;
+    const materials = made.filter(m => m.kind === 'ShaderMaterial').map(m => m.obj);
+    assert.ok(materials.length >= 6);
+    const missing = materials.filter(m => !renderers[0].compiled?.has(m));
+    assert.equal(missing.length, 0, `${quality}: ${missing.length} materials not compiled`);
+    s.dispose();
+  }
+});
+
+test('quality sets the star count, and only medium and high post-process', async () => {
   for (const quality of ['low', 'medium', 'high']) {
     const { ctx, made } = makeCtx({ quality });
-    const s = saver.create(canvas(), ctx);
+    const s = await saver.create(canvas(), ctx);
     s.resize(640, 360);
     s.renderAt(5);
     assert.equal(starsOf(s.scene).geometry.attributes.position.count, QUALITY[quality].stars, quality);
@@ -125,31 +145,31 @@ test('quality sets the star count, and only medium and high post-process', () =>
   }
 });
 
-test('an unknown quality falls back to medium', () => {
+test('an unknown quality falls back to medium', async () => {
   const { ctx } = makeCtx({ quality: 'ultra' });
-  const s = saver.create(canvas(), ctx);
+  const s = await saver.create(canvas(), ctx);
   assert.equal(starsOf(s.scene).geometry.attributes.position.count, QUALITY.medium.stars);
   s.dispose();
 });
 
-test('the same seed builds the same galaxy and another seed a different one', () => {
-  const build = (seed) => {
+test('the same seed builds the same galaxy and another seed a different one', async () => {
+  const build = async (seed) => {
     const { ctx } = makeCtx({ seed });
-    const s = saver.create(canvas(), ctx);
+    const s = await saver.create(canvas(), ctx);
     const h = hashFloats(starsOf(s.scene).geometry.attributes.position.array);
     s.dispose();
     return h;
   };
-  assert.equal(build('lull'), build('lull'));
-  assert.notEqual(build('lull'), build('other'));
-  assert.equal(build(7), build(7));
+  assert.equal(await build('lull'), await build('lull'));
+  assert.notEqual(await build('lull'), await build('other'));
+  assert.equal(await build(7), await build(7));
 });
 
-test('dispose frees every geometry, material and render target, ten cycles running', () => {
+test('dispose frees every geometry, material and render target, ten cycles running', async () => {
   let perCycle = null;
   for (let cycle = 0; cycle < 10; cycle++) {
     const { ctx, made, renderers } = makeCtx({ quality: cycle % 2 ? 'high' : 'medium' });
-    const s = saver.create(canvas(), ctx);
+    const s = await saver.create(canvas(), ctx);
     s.resize(800, 450);
     s.start();
     ctx.clock.step();
@@ -164,10 +184,10 @@ test('dispose frees every geometry, material and render target, ten cycles runni
   assert.ok(perCycle > 0);
 });
 
-test('start runs frames off the injected clock, stop halts them, start resumes', () => {
+test('start runs frames off the injected clock, stop halts them, start resumes', async () => {
   const { ctx } = makeCtx();
   const clock = ctx.clock;
-  const s = saver.create(canvas(), ctx);
+  const s = await saver.create(canvas(), ctx);
   s.resize(320, 200);
   s.start();
   s.start(); // a second start schedules nothing more
@@ -187,10 +207,10 @@ test('start runs frames off the injected clock, stop halts them, start resumes',
   assert.equal(clock.pending(), 0);
 });
 
-test('reduced motion slows the galaxy to a near-standstill and never flies the camera', () => {
-  const run = (reducedMotion) => {
+test('reduced motion slows the galaxy to a near-standstill and never flies the camera', async () => {
+  const run = async (reducedMotion) => {
     const { ctx } = makeCtx({ reducedMotion });
-    const s = saver.create(canvas(), ctx);
+    const s = await saver.create(canvas(), ctx);
     s.resize(640, 360);
     const spin = [];
     const cam = [];
@@ -202,15 +222,15 @@ test('reduced motion slows the galaxy to a near-standstill and never flies the c
     s.dispose();
     return { spin, cam };
   };
-  const normal = run(false), calm = run(true);
+  const normal = await run(false), calm = await run(true);
   assert.ok(calm.spin.at(-1) < normal.spin.at(-1) * 0.15, 'galaxy time crawls');
   const moved = Math.max(...calm.cam.map(p => p.distanceTo(calm.cam[0])));
   assert.ok(moved < 1, `camera stays put (${moved})`);
 });
 
-test('the camera makes an occasional cinematic flight in toward the disk and back', () => {
+test('the camera makes an occasional cinematic flight in toward the disk and back', async () => {
   const { ctx } = makeCtx({ seed: 99 });
-  const s = saver.create(canvas(), ctx);
+  const s = await saver.create(canvas(), ctx);
   s.resize(640, 360);
   const dist = [];
   for (let t = 0; t <= 600; t += 1) {
@@ -228,9 +248,9 @@ test('the camera makes an occasional cinematic flight in toward the disk and bac
   assert.ok(flights >= 2 && flights <= 8, `occasional: ${flights} flights in ten minutes`);
 });
 
-test('resize sets the renderer, the camera aspect and the bloom targets', () => {
+test('resize sets the renderer, the camera aspect and the bloom targets', async () => {
   const { ctx, made, renderers } = makeCtx({ quality: 'high', pixelRatio: 2 });
-  const s = saver.create(canvas(), ctx);
+  const s = await saver.create(canvas(), ctx);
   s.resize(1000, 500);
   assert.deepEqual(renderers[0].size, [1000, 500]);
   assert.equal(renderers[0].pr, 2);
@@ -240,9 +260,9 @@ test('resize sets the renderer, the camera aspect and the bloom targets', () => 
   s.dispose();
 });
 
-test('a failing frame reports through onError and stops the loop', () => {
+test('a failing frame reports through onError and stops the loop', async () => {
   const { ctx, renderers, errors } = makeCtx();
-  const s = saver.create(canvas(), ctx);
+  const s = await saver.create(canvas(), ctx);
   s.resize(320, 200);
   s.start();
   renderers[0].throwOnRender = true;
@@ -257,7 +277,7 @@ test('frame stats count draw calls per frame within the spec budget', async () =
   const { budgets } = JSON.parse(spec);
   for (const quality of ['low', 'medium', 'high']) {
     const { ctx } = makeCtx({ quality });
-    const s = saver.create(canvas(), ctx);
+    const s = await saver.create(canvas(), ctx);
     s.resize(640, 360);
     s.renderAt(3);
     const calls = s.stats().calls;

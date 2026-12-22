@@ -33,7 +33,8 @@ window.boot = async (opts) => {
 };
 // Times n frames, each forced to finish on the GPU by reading back one pixel.
 window.benchFrom = 30;
-window.bench = (n) => {
+window.bench = (n, hide = []) => {
+  window.saver.scene.children.forEach(o => { o.visible = !hide.includes(o.name); });
   const gl = document.getElementById('c').getContext('webgl2');
   const px = new Uint8Array(4), ms = [];
   for (let i = 0; i < n; i++) {
@@ -46,6 +47,17 @@ window.bench = (n) => {
   const e = gl.getExtension('WEBGL_debug_renderer_info');
   return { gpu: gl.getParameter(e ? e.UNMASKED_RENDERER_WEBGL : gl.RENDERER), median: ms[n >> 1], p95: ms[Math.floor(n * 0.95)], stats: window.saver.stats() };
 };
+// Counts frames presented on requestAnimationFrame over a few real seconds.
+window.live = (sec) => new Promise((resolve) => {
+  let n = 0;
+  const t0 = performance.now();
+  const loop = (now) => {
+    window.saver.renderAt(30 + (now - t0) / 1000);
+    n++;
+    if (now - t0 < sec * 1000) requestAnimationFrame(loop); else resolve(n / ((now - t0) / 1000));
+  };
+  requestAnimationFrame(loop);
+});
 window.frameAt = (sec, hide = []) => {
   window.saver.scene.children.forEach(o => { o.visible = !hide.includes(o.name); });
   window.saver.renderAt(sec);
@@ -86,13 +98,15 @@ if (mode === 'thumb') {
   console.log(out, errors.length ? errors : 'no errors');
 } else if (mode === 'bench') {
   const [w = '1920', h = '1080', n = '240'] = rest;
-  for (const quality of ['low', 'medium', 'high']) {
+  for (const quality of (process.env.QUALITY || 'low,medium,high').split(',')) {
     const { browser, page, errors } = await open(+w, +h, { seed: 20261221, quality });
     // T0 picks the saver time to time from, e.g. the middle of a flight.
     await page.evaluate((t) => { window.benchFrom = t; }, +(process.env.T0 || 30));
     await page.evaluate(() => window.bench(30)); // warm up: compile shaders, upload buffers
-    const r = await page.evaluate((k) => window.bench(k), +n);
-    console.log(quality, `${w}x${h}`, `median ${r.median.toFixed(2)} ms`, `p95 ${r.p95.toFixed(2)} ms`, JSON.stringify(r.stats), r.gpu, errors.length ? errors : '');
+    const hide = (process.env.HIDE || '').split(',').filter(Boolean);
+    const r = await page.evaluate(([k, h]) => window.bench(k, h), [+n, hide]);
+    const fps = await page.evaluate(() => window.live(3));
+    console.log(quality, `${w}x${h}`, `live ${fps.toFixed(1)} fps`, `median ${r.median.toFixed(2)} ms`, `p95 ${r.p95.toFixed(2)} ms`, JSON.stringify(r.stats), r.gpu, errors.length ? errors : '');
     await browser.close();
   }
 } else {

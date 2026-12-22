@@ -273,7 +273,7 @@ function planFlights(seed, nebulae, p) {
 
 // -- the saver --------------------------------------------------------------------
 
-function create(canvas, ctx = {}) {
+function build(canvas, ctx = {}) {
   const THREE = ctx.THREE;
   if (!THREE) throw new Error('LullGalaxy needs ctx.THREE from Lull');
   // Everything random is derived from ctx.seed through named mulberry32 streams (gen.js),
@@ -338,7 +338,8 @@ function create(canvas, ctx = {}) {
   // The diffuse disk.
   const diskMat = shader(DISK_VERT, DISK_FRAG, { uRadius: { value: p.radius }, uBright: { value: 0.22 * gain }, uSharp: { value: p.sharp } });
   {
-    const g = track(geometries, new THREE.PlaneGeometry(p.radius * 2.3, p.radius * 2.3));
+    // A disc rather than a square: the shader is black outside 1.1 R, so the corners are wasted fill.
+    const g = track(geometries, new THREE.CircleGeometry(p.radius * 1.12, 40));
     const disk = new THREE.Mesh(g, diskMat);
     disk.name = 'disk';
     disk.rotation.x = -Math.PI / 2;
@@ -598,9 +599,21 @@ function create(canvas, ctx = {}) {
 
   resize(canvas.clientWidth || canvas.width, canvas.clientHeight || canvas.height);
 
-  return {
+  const instance = {
     scene,
     camera,
+    // Compiles every program before the first frame, in parallel where the browser can
+    // (KHR_parallel_shader_compile), so the overlay never opens on a stalled frame.
+    async warmUp() {
+      if (typeof renderer.compileAsync !== 'function') return;
+      await renderer.compileAsync(scene, camera);
+      if (post) {
+        for (const m of [post.bright, post.blur, post.copy, post.composite]) {
+          post.quad.material = m;
+          await renderer.compileAsync(post.quadScene, post.quadCam);
+        }
+      }
+    },
     start() {
       if (running || disposed) return;
       running = true;
@@ -624,7 +637,7 @@ function create(canvas, ctx = {}) {
     stats: () => ({ ...lastStats, stars: Q.stars, quality: qualityName }),
     dispose() {
       if (disposed) return;
-      this.stop();
+      instance.stop();
       disposed = true;
       geometries.forEach(g => g.dispose());
       materials.forEach(m => m.dispose());
@@ -635,6 +648,18 @@ function create(canvas, ctx = {}) {
       renderer.dispose();
     },
   };
+  return instance;
+}
+
+async function create(canvas, ctx) {
+  const instance = build(canvas, ctx);
+  try {
+    await instance.warmUp();
+  } catch (err) {
+    instance.dispose();
+    throw err;
+  }
+  return instance;
 }
 
 export default { id: 'galaxy', create };
