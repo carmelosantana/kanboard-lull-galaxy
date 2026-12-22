@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   makeRng, galaxyParams, generateStars, starPosition, armWeight,
+  generateDust, dustWeight, generateNebulae, nebulaWeight, generateBackground,
   angularVelocity, circularVelocity, temperatureToRGB, hashFloats, QUALITY,
 } from '../../Assets/js/gen.js';
 
@@ -25,7 +26,7 @@ test('arm count, twist and bulge come from the seed and stay in range', () => {
     const p = galaxyParams(s);
     assert.deepEqual(p, galaxyParams(s));
     assert.ok(Number.isInteger(p.arms) && p.arms >= 2 && p.arms <= 5, `arms ${p.arms}`);
-    assert.ok(p.twist >= 2.5 && p.twist <= 6, `twist ${p.twist}`);
+    assert.ok(p.twist >= 2 && p.twist <= 4.5, `twist ${p.twist}`); // tighter reads as rings
     assert.ok(p.bulge >= 0.08 && p.bulge <= 0.25, `bulge ${p.bulge}`);
     seen.add(p.arms);
   }
@@ -111,15 +112,15 @@ test('the bulge is cooler and older than the young arm population', () => {
 
 // Light from stars in a ring, binned by angle. Arms show as peaks. With unwind, the
 // angle is measured from the spiral (minus twist·ln r), so a wide ring keeps its peaks sharp.
-function ringHistogram(p, s, t, r0, r1, bins = 72, unwind = false) {
+function ringHistogram(p, s, t, r0, r1, bins = 72, unwind = false, weigh = armWeight) {
   const h = new Float64Array(bins);
   for (let i = 0; i < s.count; i++) {
     const [x, , z] = starPosition(s.orbit, i, t, p);
     const r = Math.hypot(x, z);
     if (r < r0 || r > r1) continue;
     const tau = 2 * Math.PI;
-    const a = (((Math.atan2(z, x) - (unwind ? p.twist * Math.log(r) : 0)) % tau) + tau) % tau;
-    h[Math.floor(a / (2 * Math.PI) * bins) % bins] += s.size[i] * armWeight(s.orbit, i, t, p);
+    const a = (((Math.atan2(z, x) + (unwind ? p.twist * Math.log(r) : 0)) % tau) + tau) % tau;
+    h[Math.floor(a / (2 * Math.PI) * bins) % bins] += s.size[i] * weigh(s.orbit, i, t, p);
   }
   return h;
 }
@@ -144,11 +145,12 @@ test('light in each ring has one peak per arm, and the arms stay put as stars or
   }
 });
 
-test('the arms trail as a logarithmic spiral: the peak angle shifts by twist·ln(r)', () => {
+// Stars turn toward +theta, so trailing arms fall back in angle as the radius grows.
+test('the arms trail as a logarithmic spiral: the peak angle falls by twist·ln(r)', () => {
   const p = galaxyParams(21), s = generateStars(p, 80000, 21);
   const phase = (r0, r1) => fourier(ringHistogram(p, s, 0, r0, r1), p.arms).phase;
   const a = phase(p.radius * 0.3, p.radius * 0.36), b = phase(p.radius * 0.6, p.radius * 0.66);
-  const expected = p.twist * Math.log(0.63 / 0.33);
+  const expected = -p.twist * Math.log(0.63 / 0.33);
   const period = 2 * Math.PI / p.arms;
   let d = (b - a - expected) % period;
   if (d > period / 2) d -= period; if (d < -period / 2) d += period;
@@ -171,4 +173,36 @@ test('stars really orbit: an inner star sweeps more angle than an outer one', ()
   assert.ok(swept(inner) > 1.5 * swept(outer), `${swept(inner)} vs ${swept(outer)}`);
 });
 
-const PINNED_HASH = 'c2d2d139';
+test('dust, nebulae and the background starfield are seeded too', () => {
+  const p = galaxyParams(8);
+  for (const gen of [generateDust, generateNebulae]) {
+    const a = gen(p, 3000, 8), b = gen(p, 3000, 8), c = gen(p, 3000, 9);
+    assert.equal(a.count, 3000);
+    assert.equal(hashFloats(a.orbit), hashFloats(b.orbit));
+    assert.notEqual(hashFloats(a.orbit), hashFloats(c.orbit));
+  }
+  const bg = generateBackground(2000, 8);
+  assert.equal(bg.position.length, 6000);
+  assert.equal(hashFloats(bg.position), hashFloats(generateBackground(2000, 8).position));
+  for (let i = 0; i < 2000; i++) {
+    const d = Math.hypot(bg.position[i * 3], bg.position[i * 3 + 1], bg.position[i * 3 + 2]);
+    assert.ok(d > p.radius * 5, 'the background sits well outside the galaxy');
+  }
+});
+
+test('nebulae glow only on the arm crests and dust lies along the inner edge', () => {
+  const p = galaxyParams(31);
+  const neb = generateNebulae(p, 20000, 31), dust = generateDust(p, 40000, 31);
+  const stars = generateStars(p, 60000, 31);
+  const ring = (set, weigh) => fourier(ringHistogram(p, set, 0, p.radius * 0.3, p.radius * 0.6, 72, true, weigh), p.arms);
+  const crest = ring(stars, armWeight), glow = ring(neb, nebulaWeight), lane = ring(dust, dustWeight);
+  assert.ok(glow.amp > crest.amp, `nebulae are more confined than stars (${glow.amp} vs ${crest.amp})`);
+  assert.ok(lane.amp > 0.3, `dust follows the arms (${lane.amp})`);
+  // Inner edge: in the unwound frame the lane sits just behind the crest in angle.
+  const period = 2 * Math.PI / p.arms;
+  let d = (lane.phase - crest.phase) % period;
+  if (d > period / 2) d -= period; if (d < -period / 2) d += period;
+  assert.ok(d < 0 && d > -period / 3, `dust lane offset ${d.toFixed(3)} rad`);
+});
+
+const PINNED_HASH = 'b88f7488';

@@ -1,0 +1,267 @@
+// The saver against the real three.js that Lull vendors, with a recording stand-in for
+// WebGLRenderer (Node has no WebGL). Lull sits next to this plugin, as in the harness and in CI.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import * as REAL from '../../../Lull/Assets/vendor/three/three.module.js';
+import saver from '../../Assets/js/galaxy.js';
+import { QUALITY, hashFloats } from '../../Assets/js/gen.js';
+
+// Every GPU-backed object the saver makes is recorded, so dispose() can be checked against them.
+function trackedThree() {
+  const made = [];
+  const T = { ...REAL };
+  for (const name of ['BufferGeometry', 'PlaneGeometry', 'ShaderMaterial', 'RawShaderMaterial', 'PointsMaterial',
+    'MeshBasicMaterial', 'WebGLRenderTarget', 'Texture', 'DataTexture', 'CanvasTexture']) {
+    const Base = REAL[name];
+    T[name] = class extends Base {
+      constructor(...args) {
+        super(...args);
+        const rec = { kind: name, obj: this, disposed: false };
+        this.addEventListener('dispose', () => { rec.disposed = true; });
+        made.push(rec);
+      }
+    };
+  }
+  const renderers = [];
+  T.WebGLRenderer = class FakeRenderer {
+    constructor(opts) {
+      this.canvas = opts.canvas;
+      this.domElement = opts.canvas;
+      this.disposed = false;
+      this.size = [0, 0];
+      this.pr = 1;
+      this.frames = 0;
+      this.targets = [];
+      this.info = { autoReset: true, render: { calls: 0, triangles: 0, points: 0, lines: 0, frame: 0 }, reset() { Object.assign(this.render, { calls: 0, triangles: 0, points: 0 }); } };
+      this.extensions = { has: () => true };
+      this.capabilities = { isWebGL2: true, maxTextureSize: 4096 };
+      renderers.push(this);
+    }
+    setPixelRatio(p) { this.pr = p; }
+    getPixelRatio() { return this.pr; }
+    setSize(w, h) { this.size = [w, h]; }
+    getDrawingBufferSize(v) { return v.set(this.size[0] * this.pr, this.size[1] * this.pr); }
+    setClearColor() {}
+    setRenderTarget(t) { this.target = t; }
+    clear() {}
+    resetState() {}
+    render(scene, camera) {
+      if (this.disposed) throw new Error('render after dispose');
+      if (this.throwOnRender) throw new Error('boom');
+      this.targets.push(this.target ?? null);
+      this.lastScene = scene;
+      this.lastCamera = camera;
+      scene.traverseVisible(o => { if (o.isPoints || o.isMesh) this.info.render.calls++; });
+    }
+    dispose() { this.disposed = true; }
+  };
+  return { T, made, renderers };
+}
+
+// Lull's clock (docs/addon-contract.md): the only time source and frame scheduler. Here
+// time is virtual, as in the eval harness: a frame runs only when the test steps it.
+function manualClock(start = 1000) {
+  let t = start, queue = new Map(), next = 1;
+  return {
+    now: () => t,
+    requestFrame(cb) { const h = next++; queue.set(h, cb); return h; },
+    cancelFrame(h) { queue.delete(h); },
+    pending: () => queue.size,
+    step(ms = 1000 / 60) {
+      t += ms;
+      const due = [...queue.values()];
+      queue = new Map();
+      due.forEach(cb => cb(t));
+      return due.length;
+    },
+  };
+}
+
+// The saver must not reach for the browser's own scheduler or clock.
+function forbidGlobals() {
+  globalThis.requestAnimationFrame = () => { throw new Error('use ctx.clock.requestFrame'); };
+  globalThis.cancelAnimationFrame = () => { throw new Error('use ctx.clock.cancelFrame'); };
+}
+forbidGlobals();
+
+function makeCtx(over = {}) {
+  const { T, made, renderers } = trackedThree();
+  const errors = [];
+  const ctx = {
+    THREE: T, seed: 'lull', rng: Math.random, reducedMotion: false, quality: 'low',
+    clock: manualClock(), pixelRatio: 1, onError: (e) => errors.push(e), ...over,
+  };
+  return { ctx, made, renderers, errors };
+}
+
+const canvas = () => ({ width: 300, height: 150, style: {}, addEventListener() {}, removeEventListener() {} });
+
+function starsOf(scene) {
+  let found = null;
+  scene.traverse(o => { if (o.isPoints && o.name === 'stars') found = o; });
+  return found;
+}
+
+test('the module exports the galaxy saver and an instance has the contract methods', () => {
+  assert.equal(saver.id, 'galaxy');
+  assert.equal(typeof saver.create, 'function');
+  const { ctx } = makeCtx();
+  const s = saver.create(canvas(), ctx);
+  for (const m of ['start', 'stop', 'resize', 'dispose']) assert.equal(typeof s[m], 'function', m);
+  s.dispose();
+});
+
+test('quality sets the star count, and only medium and high post-process', () => {
+  for (const quality of ['low', 'medium', 'high']) {
+    const { ctx, made } = makeCtx({ quality });
+    const s = saver.create(canvas(), ctx);
+    s.resize(640, 360);
+    s.renderAt(5);
+    assert.equal(starsOf(s.scene).geometry.attributes.position.count, QUALITY[quality].stars, quality);
+    const targets = made.filter(m => m.kind === 'WebGLRenderTarget').length;
+    if (quality === 'low') assert.equal(targets, 0, 'low renders straight to the screen');
+    else assert.ok(targets >= 3, `${quality} makes bloom targets (${targets})`);
+    s.dispose();
+  }
+});
+
+test('an unknown quality falls back to medium', () => {
+  const { ctx } = makeCtx({ quality: 'ultra' });
+  const s = saver.create(canvas(), ctx);
+  assert.equal(starsOf(s.scene).geometry.attributes.position.count, QUALITY.medium.stars);
+  s.dispose();
+});
+
+test('the same seed builds the same galaxy and another seed a different one', () => {
+  const build = (seed) => {
+    const { ctx } = makeCtx({ seed });
+    const s = saver.create(canvas(), ctx);
+    const h = hashFloats(starsOf(s.scene).geometry.attributes.position.array);
+    s.dispose();
+    return h;
+  };
+  assert.equal(build('lull'), build('lull'));
+  assert.notEqual(build('lull'), build('other'));
+  assert.equal(build(7), build(7));
+});
+
+test('dispose frees every geometry, material and render target, ten cycles running', () => {
+  let perCycle = null;
+  for (let cycle = 0; cycle < 10; cycle++) {
+    const { ctx, made, renderers } = makeCtx({ quality: cycle % 2 ? 'high' : 'medium' });
+    const s = saver.create(canvas(), ctx);
+    s.resize(800, 450);
+    s.start();
+    ctx.clock.step();
+    s.renderAt(12);
+    s.stop();
+    s.dispose();
+    const left = made.filter(m => !m.disposed).map(m => m.kind);
+    assert.deepEqual(left, [], `cycle ${cycle}: undisposed ${left.join(', ')}`);
+    assert.ok(renderers.every(r => r.disposed), 'the renderer is disposed');
+    if (cycle < 2) perCycle = made.length; // high and medium each make a fixed set
+  }
+  assert.ok(perCycle > 0);
+});
+
+test('start runs frames off the injected clock, stop halts them, start resumes', () => {
+  const { ctx } = makeCtx();
+  const clock = ctx.clock;
+  const s = saver.create(canvas(), ctx);
+  s.resize(320, 200);
+  s.start();
+  s.start(); // a second start schedules nothing more
+  assert.equal(clock.pending(), 1);
+  for (let i = 0; i < 61; i++) clock.step(1000 / 60);
+  const t1 = s.time();
+  assert.ok(Math.abs(t1 - 1) < 1e-6, `sixty virtual frames are one saver second (${t1})`);
+  s.stop();
+  assert.equal(clock.pending(), 0, 'stop leaves no frame scheduled');
+  clock.step(60000);
+  s.start();
+  clock.step(1000 / 60);
+  clock.step(1000 / 60);
+  assert.ok(s.time() - t1 < 0.1, 'time does not jump across a stop');
+  s.stop();
+  s.dispose();
+  assert.equal(clock.pending(), 0);
+});
+
+test('reduced motion slows the galaxy to a near-standstill and never flies the camera', () => {
+  const run = (reducedMotion) => {
+    const { ctx } = makeCtx({ reducedMotion });
+    const s = saver.create(canvas(), ctx);
+    s.resize(640, 360);
+    const spin = [];
+    const cam = [];
+    for (let t = 0; t <= 600; t += 5) {
+      s.renderAt(t);
+      spin.push(s.galaxyTime());
+      cam.push(s.camera.position.clone());
+    }
+    s.dispose();
+    return { spin, cam };
+  };
+  const normal = run(false), calm = run(true);
+  assert.ok(calm.spin.at(-1) < normal.spin.at(-1) * 0.15, 'galaxy time crawls');
+  const moved = Math.max(...calm.cam.map(p => p.distanceTo(calm.cam[0])));
+  assert.ok(moved < 1, `camera stays put (${moved})`);
+});
+
+test('the camera makes an occasional cinematic flight in toward the disk and back', () => {
+  const { ctx } = makeCtx({ seed: 99 });
+  const s = saver.create(canvas(), ctx);
+  s.resize(640, 360);
+  const dist = [];
+  for (let t = 0; t <= 600; t += 1) {
+    s.renderAt(t);
+    dist.push(s.camera.position.length());
+  }
+  s.dispose();
+  const far = Math.max(...dist), near = Math.min(...dist);
+  assert.ok(near < far * 0.5, `a flight comes close (${near.toFixed(1)} vs ${far.toFixed(1)})`);
+  assert.ok(dist.slice(0, 20).every(d => d > far * 0.7), 'it opens on the whole galaxy');
+  const step = Math.max(...dist.slice(1).map((d, i) => Math.abs(d - dist[i])));
+  assert.ok(step < far * 0.08, `the flight is smooth (largest 1 s step ${step.toFixed(2)})`);
+  let flights = 0;
+  for (let i = 1; i < dist.length; i++) if (dist[i - 1] >= far * 0.6 && dist[i] < far * 0.6) flights++;
+  assert.ok(flights >= 2 && flights <= 8, `occasional: ${flights} flights in ten minutes`);
+});
+
+test('resize sets the renderer, the camera aspect and the bloom targets', () => {
+  const { ctx, made, renderers } = makeCtx({ quality: 'high', pixelRatio: 2 });
+  const s = saver.create(canvas(), ctx);
+  s.resize(1000, 500);
+  assert.deepEqual(renderers[0].size, [1000, 500]);
+  assert.equal(renderers[0].pr, 2);
+  assert.equal(s.camera.aspect, 2);
+  const full = made.filter(m => m.kind === 'WebGLRenderTarget').map(m => m.obj.width);
+  assert.ok(full.includes(2000), `scene target at device pixels (${full})`);
+  s.dispose();
+});
+
+test('a failing frame reports through onError and stops the loop', () => {
+  const { ctx, renderers, errors } = makeCtx();
+  const s = saver.create(canvas(), ctx);
+  s.resize(320, 200);
+  s.start();
+  renderers[0].throwOnRender = true;
+  ctx.clock.step();
+  assert.equal(errors.length, 1);
+  assert.equal(ctx.clock.pending(), 0, 'no frame after an error');
+  s.dispose();
+});
+
+test('frame stats count draw calls per frame within the spec budget', async () => {
+  const spec = (await import('node:fs')).readFileSync(new URL('../../spec.json', import.meta.url), 'utf8');
+  const { budgets } = JSON.parse(spec);
+  for (const quality of ['low', 'medium', 'high']) {
+    const { ctx } = makeCtx({ quality });
+    const s = saver.create(canvas(), ctx);
+    s.resize(640, 360);
+    s.renderAt(3);
+    const calls = s.stats().calls;
+    assert.ok(calls > 0 && calls <= budgets.drawCallsMax, `${quality}: ${calls} calls`);
+    s.dispose();
+  }
+});

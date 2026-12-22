@@ -52,7 +52,7 @@ export function galaxyParams(seed) {
   const rng = makeRng('params:' + seed);
   const radius = 100;
   const arms = 2 + Math.floor(rng() * 4);
-  const twist = 2.5 + rng() * 3.5;
+  const twist = 2 + rng() * 2.5;
   const bulge = 0.08 + rng() * 0.17;
   const core = bulge * radius;
   // Outer disk turns once in about 40 minutes; the core in a few.
@@ -131,7 +131,7 @@ function cachedColor(T) {
 
 // Stars come in three populations: the bulge (old, cool, puffy), the old disk
 // (warm, smooth, weakly tied to the arms) and the young disk (hot, thin, lit only
-// in the arms, half of them born in tight clusters that shear apart slowly).
+// in the arms, some of them born in loose clusters that shear apart slowly).
 // orbit holds [R, theta0, height, armAffinity] per star; size is relative brightness.
 export function generateStars(p, count, seed) {
   const rng = makeRng('stars:' + seed);
@@ -153,22 +153,22 @@ export function generateStars(p, count, seed) {
       T = 2800 + 2600 * Math.pow(rng(), 1.6);
       s = 0.5 + 0.8 * rng();
     } else if (i < nBulge + nYoung) {
-      if (clusterLeft <= 0 && rng() < 0.5) {
+      if (clusterLeft <= 0 && rng() < 0.3) {
         cluster = { R: p.core * 0.9 + rng() * (p.radius - p.core * 0.9), theta: rng() * 2 * Math.PI };
         clusterLeft = 20 + Math.floor(rng() * 60);
       }
       if (clusterLeft > 0) {
-        R = cluster.R + gaussian(rng) * 0.6;
-        theta = cluster.theta + (gaussian(rng) * 0.6) / cluster.R;
+        R = cluster.R + gaussian(rng) * 1.2;
+        theta = cluster.theta + (gaussian(rng) * 1.2) / cluster.R;
         clusterLeft--;
       } else {
         R = p.core * 0.8 + Math.pow(rng(), 0.85) * (p.radius * 1.02 - p.core * 0.8);
         theta = rng() * 2 * Math.PI;
       }
-      y = gaussian(rng) * p.thickness * 0.35;
+      y = gaussian(rng) * p.thickness * 0.18;
       aff = 0.82 + 0.18 * rng();
       T = 7500 * Math.pow(30000 / 7500, Math.pow(rng(), 1.5)); // log-spaced, weighted to the cooler end
-      s = 1.1 + 1.6 * rng() + (rng() < 0.02 ? 2.5 : 0);
+      s = 0.9 + 1.1 * rng() + (rng() < 0.02 ? 2 : 0);
     } else {
       R = -Math.log(1 - rng() * 0.985) * p.radius * 0.28 + p.core * 0.3;
       if (R > p.radius * 1.15) R = p.radius * (0.4 + rng() * 0.7);
@@ -192,9 +192,10 @@ export function generateStars(p, count, seed) {
   return { count, orbit, color, size };
 }
 
-// Where the arm crest sits: the angle of the spiral at radius R and time t.
+// Where the arm crest sits: the angle of the spiral at radius R and time t. Stars turn
+// toward +theta, so the spiral angle falls with radius and the arms trail.
 function armPhase(R, theta, t, p) {
-  const spiral = p.twist * Math.log(Math.max(R, 1) / p.core) + p.phase + p.patternSpeed * t;
+  const spiral = -p.twist * Math.log(Math.max(R, 1) / p.core) + p.phase + p.patternSpeed * t;
   return p.arms * (theta - spiral);
 }
 
@@ -212,6 +213,85 @@ export function armWeight(orbit, i, t, p) {
   const theta = orbit[i * 4 + 1] + angularVelocity(R, p) * t;
   const crest = 0.5 + 0.5 * Math.cos(armPhase(R, theta, t, p));
   return 1 - aff + aff * 1.8 * Math.pow(crest, p.sharp);
+}
+
+// Dust: a thin layer of soft absorbing puffs. It is shaped by the same wave, but its lane
+// sits on the inner (concave) edge of each arm, where gas is compressed before stars form.
+export const DUST_OFFSET = 0.9; // in arm-phase radians, behind the crest
+
+export function generateDust(p, count, seed) {
+  const rng = makeRng('dust:' + seed);
+  const orbit = new Float32Array(count * 4), size = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    orbit[i * 4] = p.core * 1.1 + Math.pow(rng(), 0.8) * (p.radius * 0.95 - p.core * 1.1);
+    orbit[i * 4 + 1] = rng() * 2 * Math.PI;
+    orbit[i * 4 + 2] = gaussian(rng) * p.thickness * 0.25;
+    orbit[i * 4 + 3] = 0.6 + 0.4 * rng(); // opacity
+    size[i] = 1.5 + 2.5 * rng();
+  }
+  return { count, orbit, size };
+}
+
+export function dustWeight(orbit, i, t, p) {
+  const R = orbit[i * 4];
+  const theta = orbit[i * 4 + 1] + angularVelocity(R, p) * t;
+  return Math.pow(0.5 + 0.5 * Math.cos(armPhase(R, theta, t, p) + DUST_OFFSET), 3);
+}
+
+// Nebulae: emission regions in the arms, mostly hydrogen-alpha pink, some oxygen teal,
+// a few blue reflection clouds. They light up only near the crest.
+const NEBULA_HUES = [[1.0, 0.36, 0.5], [1.0, 0.45, 0.42], [0.4, 0.85, 0.85], [0.55, 0.65, 1.0]];
+
+// Each cloud is a loose knot of a few puffs, so it reads as a shape rather than a dot up close.
+export function generateNebulae(p, count, seed) {
+  const rng = makeRng('nebulae:' + seed);
+  const orbit = new Float32Array(count * 4), color = new Float32Array(count * 3), size = new Float32Array(count);
+  let left = 0, R = 0, theta = 0, hue = NEBULA_HUES[0], scale = 1;
+  for (let i = 0; i < count; i++) {
+    if (left <= 0) {
+      R = p.core * 1.3 + rng() * (p.radius * 0.92 - p.core * 1.3);
+      theta = rng() * 2 * Math.PI;
+      const u = rng();
+      hue = NEBULA_HUES[u < 0.62 ? 0 : u < 0.86 ? 1 : u < 0.95 ? 2 : 3];
+      scale = 0.6 + 1.2 * rng();
+      left = 3 + Math.floor(rng() * 5);
+    }
+    left--;
+    const r = R + gaussian(rng) * 1.6 * scale;
+    orbit[i * 4] = r;
+    orbit[i * 4 + 1] = theta + (gaussian(rng) * 1.6 * scale) / r;
+    orbit[i * 4 + 2] = gaussian(rng) * p.thickness * 0.2;
+    orbit[i * 4 + 3] = 1;
+    const shade = 0.75 + 0.5 * rng();
+    color[i * 3] = Math.min(1, hue[0] * shade);
+    color[i * 3 + 1] = Math.min(1, hue[1] * shade);
+    color[i * 3 + 2] = Math.min(1, hue[2] * shade);
+    size[i] = (2.5 + 4 * Math.pow(rng(), 2)) * scale;
+  }
+  return { count, orbit, color, size };
+}
+
+export function nebulaWeight(orbit, i, t, p) {
+  const R = orbit[i * 4];
+  const theta = orbit[i * 4 + 1] + angularVelocity(R, p) * t;
+  return Math.pow(0.5 + 0.5 * Math.cos(armPhase(R, theta, t, p)), 8);
+}
+
+// The far starfield: a fixed shell of stars well outside the galaxy, so a moving camera
+// sees them shift against each other at different depths.
+export function generateBackground(count, seed) {
+  const rng = makeRng('background:' + seed);
+  const position = new Float32Array(count * 3), color = new Float32Array(count * 3), size = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    const z = rng() * 2 - 1, a = rng() * 2 * Math.PI, s = Math.sqrt(1 - z * z);
+    const d = 700 + 1100 * rng();
+    position[i * 3] = d * s * Math.cos(a);
+    position[i * 3 + 1] = d * z;
+    position[i * 3 + 2] = d * s * Math.sin(a);
+    color.set(cachedColor(3200 + 9000 * Math.pow(rng(), 2)), i * 3);
+    size[i] = 0.5 + Math.pow(rng(), 4) * 2.5;
+  }
+  return { count, position, color, size };
 }
 
 // FNV-1a over the float32 bytes: a stable fingerprint of a buffer.
