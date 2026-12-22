@@ -1,0 +1,14 @@
+{
+    "name": "LullGalaxy",
+    "description": "A galaxy screensaver for Lull: a seeded spiral galaxy of hundreds of thousands of stars that turns slowly, with dust lanes, glowing nebulae and the occasional camera flight in to a nebula.",
+    "version": "0.1.0",
+    "author": "Carmelo Santana",
+    "license": "MIT",
+    "homepage": "https://github.com/carmelosantana/kanboard-lull-galaxy",
+    "kanboard_version": ">=1.2.47",
+    "php_version": ">=8.4",
+    "requires": [
+        { "plugin": "Lull", "min_version": "0.1.0", "reason": "screensaver shell, overlay and the shared three.js" }
+    ],
+    "recommends": []
+}
