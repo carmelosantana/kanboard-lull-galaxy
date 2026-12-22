@@ -87,6 +87,14 @@ class PluginTest extends Base
             $this->assertContains($item['check'], ['auto', 'judge']);
             $this->assertGreaterThan(0, $item['weight']);
         }
+        // Lull's eval scores only the auto ids in its catalog (Assets/js/eval/score.js) and adds
+        // the budgets itself, so every auto item here must be one it can measure.
+        $catalog = ['loads', 'no-errors', 'deterministic', 'seed-varies', 'no-leaks', 'stops-cleanly', 'reduced-motion', 'resize', 'non-blank'];
+        foreach ($spec['rubric'] as $item) {
+            if ($item['check'] === 'auto') {
+                $this->assertContains($item['id'], $catalog, $item['id']);
+            }
+        }
         foreach (['fpsMin', 'frameMsP95', 'drawCallsMax', 'trianglesMax', 'heapGrowthMaxMB'] as $budget) {
             $this->assertIsNumeric($spec['budgets'][$budget], $budget);
         }

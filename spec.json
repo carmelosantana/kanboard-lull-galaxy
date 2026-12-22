@@ -3,18 +3,96 @@
     "title": "Galaxy",
     "brief": "A procedurally generated spiral galaxy seen from outside. Arm count, twist and bulge come from the seed. Hundreds of thousands of GPU star points carry blackbody colours: an orange bulge, a warm old disk and blue-white young stars that light up as they cross the arms. Dark dust lanes follow the inner edge of each arm and pink and teal nebulae glow on the crests. A far starfield shows parallax as the camera moves. The disk turns differentially, inner stars faster, while the arms, a density wave, never wind up. Now and then the camera makes a slow cinematic flight in to a nebula and back out. The same seed always gives the same galaxy and the same frame at the same clock time. Reduced motion holds the camera still and slows the rotation to a crawl.",
     "rubric": [
-        { "id": "spiral", "text": "A recognisable spiral galaxy fills the frame: a bright bulge and distinct, trailing logarithmic arms whose count (2 to 5) changes with the seed.", "weight": 3, "check": "judge" },
-        { "id": "star-colour", "text": "Star colours read as stellar temperatures: red-orange and yellow in the bulge, blue-white in the arms, no unnatural greens or purples among the stars.", "weight": 2, "check": "judge" },
-        { "id": "dust-nebulae", "text": "Dark dust lanes run along the inner edge of the arms and pink or teal nebula glow sits on the arms.", "weight": 2, "check": "judge" },
-        { "id": "depth", "text": "The background starfield is sparse, dim and shifts against the galaxy as the camera moves, without competing with it.", "weight": 1, "check": "judge" },
-        { "id": "flight", "text": "An occasional camera flight eases in to a nebula or star cluster and back out with no jerks, cuts or clipping through bright points.", "weight": 2, "check": "judge" },
-        { "id": "calm", "text": "Overall the scene is calm enough for a screensaver: no flashing, no fast motion, and no point grows large enough to dominate the frame.", "weight": 2, "check": "judge" },
-        { "id": "determinism", "text": "The same seed renders the same frame at the same clock time; a different seed renders a different galaxy.", "weight": 2, "check": "auto" },
-        { "id": "reduced-motion", "text": "With reduced motion the camera does not move and the rotation is near-static.", "weight": 2, "check": "auto" },
-        { "id": "quality", "text": "low, medium and high scale the star count (60k, 180k, 400k) and post effects (none, one bloom scale, two).", "weight": 1, "check": "auto" },
-        { "id": "dispose", "text": "dispose() frees every geometry, material and render target; ten create/dispose cycles leave no growth.", "weight": 3, "check": "auto" },
-        { "id": "budgets", "text": "Frames stay within the budgets below.", "weight": 3, "check": "auto" },
-        { "id": "offline", "text": "The saver makes no network requests: three.js comes from Lull and everything else is generated.", "weight": 2, "check": "auto" }
+        {
+            "id": "spiral",
+            "text": "A recognisable spiral galaxy fills the frame: a bright bulge and distinct, trailing logarithmic arms whose count (2 to 5) changes with the seed.",
+            "weight": 3,
+            "check": "judge"
+        },
+        {
+            "id": "star-colour",
+            "text": "Star colours read as stellar temperatures: red-orange and yellow in the bulge, blue-white in the arms, no unnatural greens or purples among the stars.",
+            "weight": 2,
+            "check": "judge"
+        },
+        {
+            "id": "dust-nebulae",
+            "text": "Dark dust lanes run along the inner edge of the arms and pink or teal nebula glow sits on the arms.",
+            "weight": 2,
+            "check": "judge"
+        },
+        {
+            "id": "depth",
+            "text": "The background starfield is sparse, dim and shifts against the galaxy as the camera moves, without competing with it.",
+            "weight": 1,
+            "check": "judge"
+        },
+        {
+            "id": "flight",
+            "text": "An occasional camera flight eases in to a nebula or star cluster and back out with no jerks, cuts or clipping through bright points.",
+            "weight": 2,
+            "check": "judge"
+        },
+        {
+            "id": "calm",
+            "text": "Overall the scene is calm enough for a screensaver: no flashing, no fast motion, and no point grows large enough to dominate the frame.",
+            "weight": 2,
+            "check": "judge"
+        },
+        {
+            "id": "loads",
+            "text": "The module loads and create() returns an instance with start, stop, resize and dispose.",
+            "weight": 2,
+            "check": "auto"
+        },
+        {
+            "id": "no-errors",
+            "text": "No console errors or onError reports, and no network requests: three.js comes from Lull and everything else is generated.",
+            "weight": 2,
+            "check": "auto"
+        },
+        {
+            "id": "non-blank",
+            "text": "Frames show the galaxy, not a black or flat canvas.",
+            "weight": 2,
+            "check": "auto"
+        },
+        {
+            "id": "deterministic",
+            "text": "The same seed renders the same frame at the same clock time.",
+            "weight": 2,
+            "check": "auto"
+        },
+        {
+            "id": "seed-varies",
+            "text": "A different seed renders a different galaxy: arm count, twist and bulge change.",
+            "weight": 1,
+            "check": "auto"
+        },
+        {
+            "id": "reduced-motion",
+            "text": "With reduced motion the camera does not move and the rotation slows to 6 %.",
+            "weight": 2,
+            "check": "auto"
+        },
+        {
+            "id": "resize",
+            "text": "resize() keeps the galaxy framed, portrait phones included, and resizes the bloom targets.",
+            "weight": 1,
+            "check": "auto"
+        },
+        {
+            "id": "no-leaks",
+            "text": "dispose() frees every geometry, material and render target and the renderer; ten create/dispose cycles leave nothing behind.",
+            "weight": 3,
+            "check": "auto"
+        },
+        {
+            "id": "stops-cleanly",
+            "text": "stop() leaves no frame scheduled.",
+            "weight": 1,
+            "check": "auto"
+        }
     ],
     "budgets": {
         "fpsMin": 50,
