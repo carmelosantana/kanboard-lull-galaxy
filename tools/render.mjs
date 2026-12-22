@@ -4,6 +4,9 @@
 //
 //   node LullGalaxy/tools/render.mjs thumb                      # writes Assets/img/thumb.png
 //   node LullGalaxy/tools/render.mjs frames <outdir> [seed] [quality] [w] [h] [t...]
+//   node LullGalaxy/tools/render.mjs bench [w] [h] [frames]     # GPU frame times per quality
+//
+// GPU=1 renders on the machine's GPU (ANGLE over OpenGL) instead of SwiftShader.
 import { createRequire } from 'node:module';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +31,21 @@ window.boot = async (opts) => {
   s.resize(opts.w, opts.h);
   window.saver = s;
 };
+// Times n frames, each forced to finish on the GPU by reading back one pixel.
+window.benchFrom = 30;
+window.bench = (n) => {
+  const gl = document.getElementById('c').getContext('webgl2');
+  const px = new Uint8Array(4), ms = [];
+  for (let i = 0; i < n; i++) {
+    const t0 = performance.now();
+    window.saver.renderAt(window.benchFrom + i / 60);
+    gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    ms.push(performance.now() - t0);
+  }
+  ms.sort((a, b) => a - b);
+  const e = gl.getExtension('WEBGL_debug_renderer_info');
+  return { gpu: gl.getParameter(e ? e.UNMASKED_RENDERER_WEBGL : gl.RENDERER), median: ms[n >> 1], p95: ms[Math.floor(n * 0.95)], stats: window.saver.stats() };
+};
 window.frameAt = (sec, hide = []) => {
   window.saver.scene.children.forEach(o => { o.visible = !hide.includes(o.name); });
   window.saver.renderAt(sec);
@@ -36,7 +54,9 @@ window.frameAt = (sec, hide = []) => {
 </script></body></html>`;
 
 async function open(w, h, opts) {
-  const browser = await chromium.launch({ args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'] });
+  const args = process.env.GPU ? ['--use-angle=gl', '--enable-gpu', '--ignore-gpu-blocklist']
+    : ['--use-angle=swiftshader', '--enable-unsafe-swiftshader', '--ignore-gpu-blocklist'];
+  const browser = await chromium.launch({ args });
   const page = await browser.newPage({ viewport: { width: w, height: h } });
   const errors = [];
   page.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
@@ -64,6 +84,17 @@ if (mode === 'thumb') {
   await writeFile(out, await page.locator('#c').screenshot({ type: 'png' }));
   await browser.close();
   console.log(out, errors.length ? errors : 'no errors');
+} else if (mode === 'bench') {
+  const [w = '1920', h = '1080', n = '240'] = rest;
+  for (const quality of ['low', 'medium', 'high']) {
+    const { browser, page, errors } = await open(+w, +h, { seed: 20261221, quality });
+    // T0 picks the saver time to time from, e.g. the middle of a flight.
+    await page.evaluate((t) => { window.benchFrom = t; }, +(process.env.T0 || 30));
+    await page.evaluate(() => window.bench(30)); // warm up: compile shaders, upload buffers
+    const r = await page.evaluate((k) => window.bench(k), +n);
+    console.log(quality, `${w}x${h}`, `median ${r.median.toFixed(2)} ms`, `p95 ${r.p95.toFixed(2)} ms`, JSON.stringify(r.stats), r.gpu, errors.length ? errors : '');
+    await browser.close();
+  }
 } else {
   const [outdir, seed = '20261221', quality = 'high', w = '1280', h = '720', ...times] = rest;
   await mkdir(outdir, { recursive: true });
