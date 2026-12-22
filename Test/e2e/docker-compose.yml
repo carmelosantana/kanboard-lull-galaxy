@@ -1,0 +1,27 @@
+# Throwaway Kanboard for the LullGalaxy live E2E (http://localhost:18256, admin/admin). Made-up data only.
+# Run from the harness (kanboard-plugins/):
+#   docker compose -f LullGalaxy/Test/e2e/docker-compose.yml up -d
+#   PLAYWRIGHT=$PWD/node_modules/playwright node LullGalaxy/Test/e2e/galaxy-e2e.mjs
+#   docker compose -f LullGalaxy/Test/e2e/docker-compose.yml down -v
+name: kb-e2e-lull-galaxy
+
+services:
+  kanboard:
+    image: kanboard/kanboard:v1.2.58
+    container_name: kb-e2e-lull-galaxy
+    network_mode: bridge
+    ports:
+      - "127.0.0.1:18256:80"
+    entrypoint: ["/bin/bash", "/usr/local/bin/entrypoint-dev.sh"]
+    tmpfs:
+      - /var/www/app/plugins:mode=0777
+    volumes:
+      - ../../../testing/entrypoint-dev.sh:/usr/local/bin/entrypoint-dev.sh:ro
+      - ../../../testing/overlays/jsonrpc/ProcedureHandler.php:/var/www/app/libs/jsonrpc/src/JsonRPC/ProcedureHandler.php:ro
+      - kb-e2e-lull-galaxy-data:/var/www/app/data
+      - ../..:/var/www/app/plugins/LullGalaxy:ro
+      - ../../../Lull:/var/www/app/plugins/Lull:ro
+      - ../../../Harbor:/var/www/app/plugins/Harbor:ro
+
+volumes:
+  kb-e2e-lull-galaxy-data:

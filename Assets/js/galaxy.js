@@ -308,7 +308,7 @@ function build(canvas, ctx = {}) {
   };
   // Low renders straight to an 8-bit screen, so it runs dimmer to keep the core from clipping.
   const hdr = Q.bloom > 0;
-  const gain = hdr ? 1 : 0.55;
+  const gain = hdr ? 1 : 0.85;
 
   const shader = (vertexShader, fragmentShader, extra, blending) => track(materials, new THREE.ShaderMaterial({
     uniforms: { ...orbitUniforms, ...extra },

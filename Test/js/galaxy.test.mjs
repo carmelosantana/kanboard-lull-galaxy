@@ -285,3 +285,30 @@ test('frame stats count draw calls per frame within the spec budget', async () =
     s.dispose();
   }
 });
+
+// The rim of the disk, projected: how much of the screen width it spans.
+function rimSpan(s, p) {
+  let lo = Infinity, hi = -Infinity;
+  for (let a = 0; a < 2 * Math.PI; a += Math.PI / 90) {
+    const v = new REAL.Vector3(p.radius * Math.cos(a), 0, p.radius * Math.sin(a)).project(s.camera);
+    lo = Math.min(lo, v.x); hi = Math.max(hi, v.x);
+  }
+  return { lo, hi, span: (hi - lo) / 2 };
+}
+
+test('the galaxy fills a portrait phone and a landscape screen without spilling far off either', async () => {
+  const { galaxyParams } = await import('../../Assets/js/gen.js');
+  for (const seed of [1, 2, 3, 20261221]) {
+    for (const [w, h] of [[375, 812], [1280, 800]]) {
+      const { ctx } = makeCtx({ seed });
+      const s = await saver.create(canvas(), ctx);
+      s.resize(w, h);
+      s.renderAt(0);
+      s.camera.updateMatrixWorld();
+      const { lo, hi, span } = rimSpan(s, galaxyParams(seed));
+      s.dispose();
+      assert.ok(span >= 0.85, `seed ${seed} ${w}x${h}: the disk spans ${(span * 100).toFixed(0)} % of the width`);
+      assert.ok(lo > -1.25 && hi < 1.25, `seed ${seed} ${w}x${h}: the rim runs off screen (${lo.toFixed(2)}..${hi.toFixed(2)})`);
+    }
+  }
+});
