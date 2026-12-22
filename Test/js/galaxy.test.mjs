@@ -49,13 +49,21 @@ function trackedThree() {
       if (this.disposed) throw new Error('render after dispose');
       if (this.throwOnRender) throw new Error('boom');
       this.targets.push(this.target ?? null);
+      // Which output each material is drawn to: three builds a separate program per output.
+      this.drawn = this.drawn ?? new Set();
+      scene.traverseVisible(o => { if (o.material) this.drawn.add(`${o.material.uuid}:${this.target ? 'target' : 'screen'}`); });
       this.lastScene = scene;
       this.lastCamera = camera;
       scene.traverseVisible(o => { if (o.isPoints || o.isMesh) this.info.render.calls++; });
     }
     compileAsync(scene, camera) {
       this.compiled = this.compiled ?? new Set();
-      scene.traverse(o => { if (o.material) this.compiled.add(o.material); });
+      this.compiledFor = this.compiledFor ?? new Set();
+      scene.traverse(o => {
+        if (!o.material) return;
+        this.compiled.add(o.material);
+        this.compiledFor.add(`${o.material.uuid}:${this.target ? 'target' : 'screen'}`);
+      });
       return Promise.resolve(scene);
     }
     dispose() { this.disposed = true; }
@@ -192,9 +200,9 @@ test('start runs frames off the injected clock, stop halts them, start resumes',
   s.start();
   s.start(); // a second start schedules nothing more
   assert.equal(clock.pending(), 1);
-  for (let i = 0; i < 61; i++) clock.step(1000 / 60);
+  for (let i = 0; i < 60; i++) clock.step(1000 / 60);
   const t1 = s.time();
-  assert.ok(Math.abs(t1 - 1) < 1e-6, `sixty virtual frames are one saver second (${t1})`);
+  assert.ok(Math.abs(t1 - 1) < 1e-9, `sixty virtual frames are one saver second (${t1})`);
   s.stop();
   assert.equal(clock.pending(), 0, 'stop leaves no frame scheduled');
   clock.step(60000);
@@ -311,4 +319,46 @@ test('the galaxy fills a portrait phone and a landscape screen without spilling 
       assert.ok(lo > -1.25 && hi < 1.25, `seed ${seed} ${w}x${h}: the rim runs off screen (${lo.toFixed(2)}..${hi.toFixed(2)})`);
     }
   }
+});
+
+// three only frees a program's shaders once the program has been used, so warming a variant that
+// is never drawn (screen instead of render target, or the reverse) leaks GL shader objects.
+test('warm-up compiles each material for exactly the output it is drawn to', async () => {
+  for (const quality of ['low', 'medium', 'high']) {
+    const { ctx, renderers } = makeCtx({ quality });
+    const s = await saver.create(canvas(), ctx);
+    s.resize(640, 360);
+    const warmed = new Set(renderers[0].compiledFor);
+    s.renderAt(5);
+    const drawn = renderers[0].drawn;
+    const unused = [...warmed].filter(k => !drawn.has(k));
+    const cold = [...drawn].filter(k => !warmed.has(k));
+    assert.deepEqual(unused, [], `${quality}: ${unused.length} warmed variants never drawn`);
+    assert.deepEqual(cold, [], `${quality}: ${cold.length} drawn variants not warmed`);
+    s.dispose();
+  }
+});
+
+// Scene time is clock time since start(), so the stepped frame at 2 s is the frame renderAt(2) draws.
+test('the stepped frame at two seconds matches renderAt(2)', async () => {
+  const stepped = makeCtx({ quality: 'medium', clock: manualClock(0) });
+  const a = await saver.create(canvas(), stepped.ctx);
+  a.resize(640, 360);
+  a.start();
+  while (stepped.ctx.clock.now() < 2000 - 1e-6) stepped.ctx.clock.step(1000 / 60);
+  const fromClock = { t: a.time(), g: a.galaxyTime(), cam: a.camera.position.toArray(), q: a.camera.quaternion.toArray() };
+  a.stop();
+  a.dispose();
+
+  const direct = makeCtx({ quality: 'medium', clock: manualClock(0) });
+  const b = await saver.create(canvas(), direct.ctx);
+  b.resize(640, 360);
+  b.renderAt(2);
+  const atTwo = { t: b.time(), g: b.galaxyTime(), cam: b.camera.position.toArray(), q: b.camera.quaternion.toArray() };
+  b.dispose();
+
+  assert.ok(Math.abs(fromClock.t - 2) < 1e-9, `stepped scene time ${fromClock.t}`);
+  assert.ok(Math.abs(fromClock.g - atTwo.g) < 1e-9);
+  fromClock.cam.forEach((v, i) => assert.ok(Math.abs(v - atTwo.cam[i]) < 1e-6, `camera ${fromClock.cam} vs ${atTwo.cam}`));
+  fromClock.q.forEach((v, i) => assert.ok(Math.abs(v - atTwo.q[i]) < 1e-9, 'camera rotation'));
 });

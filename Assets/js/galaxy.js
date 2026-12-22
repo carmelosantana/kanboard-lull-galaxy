@@ -9,7 +9,6 @@ import {
 } from './gen.js';
 
 const REDUCED_TIME_SCALE = 0.06; // reduced motion: the disk barely turns
-const MAX_FRAME_MS = 1000;       // a long pause (tab hidden, debugger) is not a time jump
 const FLIGHT = { in: 24, dwell: 16, out: 24, firstMin: 35, firstMax: 60, gapMin: 60, gapMax: 120 };
 
 // -- GLSL -----------------------------------------------------------------------
@@ -515,7 +514,9 @@ function build(canvas, ctx = {}) {
   }
 
   // -- frames -----------------------------------------------------------------------
-  let elapsed = 0, last = null, raf = null, running = false, disposed = false;
+  // Scene time is clock time since start(), paused while stopped: the stepped frame at clock 2 s
+  // is exactly renderAt(2). Each run adds (now - runStart) to what earlier runs had reached.
+  let elapsed = 0, runBase = 0, runStart = 0, raf = null, running = false, disposed = false;
   let lastStats = { calls: 0, triangles: 0, points: 0 };
   const bufferSize = new THREE.Vector2();
 
@@ -565,8 +566,7 @@ function build(canvas, ctx = {}) {
     if (!running || disposed) return;
     try {
       const now = typeof frameNow === 'number' ? frameNow : clock.now();
-      if (last !== null) elapsed += Math.min(Math.max(now - last, 0), MAX_FRAME_MS) / 1000;
-      last = now;
+      elapsed = runBase + Math.max(now - runStart, 0) / 1000;
       draw();
       raf = clock.requestFrame(tick);
     } catch (err) {
@@ -604,20 +604,34 @@ function build(canvas, ctx = {}) {
     camera,
     // Compiles every program before the first frame, in parallel where the browser can
     // (KHR_parallel_shader_compile), so the overlay never opens on a stalled frame.
+    //
+    // three builds one program per material and output (screen or render target), and frees a
+    // program's shaders only once it has been used. So each material is compiled with the
+    // target it is really drawn to, and passes that never draw (copy with one bloom level)
+    // are not compiled at all.
     async warmUp() {
       if (typeof renderer.compileAsync !== 'function') return;
-      await renderer.compileAsync(scene, camera);
+      const compileFor = async (target, sceneToCompile, cam) => {
+        renderer.setRenderTarget(target);
+        await renderer.compileAsync(sceneToCompile, cam);
+      };
+      await compileFor(post ? post.scene : null, scene, camera);
       if (post) {
-        for (const m of [post.bright, post.blur, post.copy, post.composite]) {
-          post.quad.material = m;
-          await renderer.compileAsync(post.quadScene, post.quadCam);
+        const passes = [[post.bright, post.levels[0].a], [post.blur, post.levels[0].a]];
+        if (post.levels.length > 1) passes.push([post.copy, post.levels[1].a]);
+        passes.push([post.composite, null]);
+        for (const [material, target] of passes) {
+          post.quad.material = material;
+          await compileFor(target, post.quadScene, post.quadCam);
         }
       }
+      renderer.setRenderTarget(null);
     },
     start() {
       if (running || disposed) return;
       running = true;
-      last = null;
+      runBase = elapsed;
+      runStart = clock.now();
       raf = clock.requestFrame(tick);
     },
     stop() {
