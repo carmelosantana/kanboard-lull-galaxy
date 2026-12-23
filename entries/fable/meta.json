@@ -1,0 +1,13 @@
+{
+    "model": "Claude Fable 5.2",
+    "tool": "Claude Code",
+    "date": "2026-12-22",
+    "minutes": 16.7,
+    "tokens": {
+        "in": 2989725,
+        "out": 76835
+    },
+    "eval": "v1",
+    "score": 78.9,
+    "module_sha256": "0a62386a3e351e8859ed4e1171a443400dfef890be1fae8e107485f2c8218e51"
+}

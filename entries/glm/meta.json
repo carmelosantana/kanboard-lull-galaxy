@@ -1,0 +1,13 @@
+{
+    "model": "GLM 5.4",
+    "tool": "Claude Code",
+    "date": "2026-12-22",
+    "minutes": 11,
+    "tokens": {
+        "in": 5537353,
+        "out": 99890
+    },
+    "eval": "v1",
+    "score": 37.8,
+    "module_sha256": "ccf66b83ac4abda9fdf4f36f6366075af5dc29a7e5b3d4e5a3287320607ab432"
+}

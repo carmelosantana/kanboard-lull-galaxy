@@ -6,6 +6,8 @@ use Kanboard\Plugin\LullGalaxy\Plugin;
 
 class PluginTest extends Base
 {
+    private const ROOT = __DIR__.'/..';
+
     private function json(): array
     {
         return json_decode((string) file_get_contents(__DIR__.'/../plugin.json'), true);
@@ -38,32 +40,49 @@ class PluginTest extends Base
         $this->assertNotEmpty($json['requires'][0]['reason']);
     }
 
-    public function testRegistersTheGalaxySaverWithLull(): void
-    {
-        [, $entries] = $this->entries();
-        $this->assertCount(1, $entries);
-        $entry = $entries[0];
+    /** Every entry of the theme: id => [name, plays in rotation]. Out of rotation: the judges gave it under 60. */
+    private const LINE_UP = [
+        'galaxy' => ['Galaxy (Opus)', true],
+        'galaxy-astra' => ['Galaxy (Astra)', true],
+        'galaxy-fable' => ['Galaxy (Fable)', true],
+        'galaxy-glm' => ['Galaxy (GLM)', false],
+        'galaxy-muse' => ['Galaxy (Muse)', false],
+    ];
 
-        $this->assertSame('galaxy', $entry['id']);
-        $this->assertMatchesRegularExpression('/^[a-z][a-z0-9-]{1,31}$/', $entry['id']);
-        $this->assertSame('Galaxy', $entry['name']);
-        $this->assertSame('plugins/LullGalaxy/Assets/js/galaxy.js', $entry['module']);
-        $this->assertSame('plugins/LullGalaxy/Assets/img/thumb.png', $entry['thumbnail']);
-        $this->assertSame('plugins/LullGalaxy/spec.json', $entry['spec']);
-        $this->assertSame($this->json()['version'], $entry['version']);
+    public function testRegistersEveryEntryOfTheTheme(): void
+    {
+        $entries = $this->entries()[1];
+        $this->assertSame(array_keys(self::LINE_UP), array_column($entries, 'id'));
+        foreach ($entries as $entry) {
+            [$name, $rotation] = self::LINE_UP[$entry['id']];
+            $this->assertSame($name, $entry['name']);
+            $this->assertSame($rotation, $entry['rotation'], $entry['id']);
+            $this->assertSame('galaxy', $entry['collection']);
+            $this->assertSame($this->json()['version'], $entry['version']);
+        }
     }
 
-    public function testEveryRegisteredPathIsAFileInsideThisPlugin(): void
+    public function testEveryRegisteredFileShipsWithThePlugin(): void
     {
-        [, $entries] = $this->entries();
-        $root = realpath(__DIR__.'/..');
-        foreach (['module', 'thumbnail', 'spec'] as $key) {
-            $path = $entries[0][$key];
-            $this->assertStringStartsWith('plugins/LullGalaxy/', $path, $key);
-            $this->assertStringNotContainsString('..', $path, $key);
-            $file = realpath($root.'/'.substr($path, strlen('plugins/LullGalaxy/')));
-            $this->assertNotFalse($file, "$key exists");
-            $this->assertStringStartsWith($root.DIRECTORY_SEPARATOR, $file, $key);
+        foreach ($this->entries()[1] as $entry) {
+            foreach (['module', 'thumbnail', 'spec', 'meta'] as $kind) {
+                $this->assertMatchesRegularExpression('#^plugins/LullGalaxy/[A-Za-z0-9_./-]+$#', $entry[$kind]);
+                $this->assertStringNotContainsString('..', $entry[$kind]);
+                $this->assertFileExists(self::ROOT.'/'.substr($entry[$kind], strlen('plugins/LullGalaxy/')), $entry['id'].' '.$kind);
+            }
+        }
+    }
+
+    /** What people see is what was judged: the entry's code is the trial's file, byte for byte. */
+    public function testTrialEntriesShipTheJudgedCode(): void
+    {
+        foreach (glob(self::ROOT.'/entries/*/meta.json') as $file) {
+            $dir = dirname($file);
+            $this->assertSame(
+                json_decode((string) file_get_contents($file), true)['module_sha256'],
+                hash_file('sha256', $dir.'/galaxy.js'),
+                basename($dir)
+            );
         }
     }
 
@@ -104,5 +123,22 @@ class PluginTest extends Base
     {
         $js = (string) file_get_contents(__DIR__.'/../Assets/js/galaxy.js');
         $this->assertMatchesRegularExpression("/export default \\{ id: 'galaxy', create \\}/", $js);
+    }
+
+    public function testLullAcceptsEveryEntryWithoutErrorsOrWarnings(): void
+    {
+        if (! class_exists(\Kanboard\Plugin\Lull\Model\SaverRegistry::class)) {
+            $this->markTestSkipped('Lull is not installed next to this plugin.');
+        }
+        (new Plugin($this->container))->initialize();
+        $registry = new \Kanboard\Plugin\Lull\Model\SaverRegistry($this->container, dirname(__DIR__, 2));
+        $mine = array_filter($registry->all(), static fn (array $e) => $e['plugin'] === 'LullGalaxy');
+        $this->assertCount(5, $mine);
+        foreach ($mine as $entry) {
+            $this->assertSame([], $entry['errors'], $entry['id']);
+            $this->assertSame([], $entry['warnings'], $entry['id']);
+            $this->assertNotEmpty($entry['meta']['model'], $entry['id']);
+            $this->assertSame($entry['meta']['score'] >= 60, $entry['rotation'], $entry['id']);
+        }
     }
 }

@@ -9,10 +9,16 @@ a nebula, lingers, and pulls back out.
 
 ![Galaxy thumbnail](Assets/img/thumb.png)
 
+## Entries
+
+The plugin holds one galaxy per AI model, all built from the same brief. This page describes the first one,
+**Galaxy (Opus)**. The others live in `entries/`, each as the exact file blind judges scored in Lull's eval.
+GLM and Muse scored under 60, so they play in rotation only as a favorite.
+
 ## Install
 
 Install Lull first, then unzip this plugin into `plugins/LullGalaxy/`, or install both from ModMenu. Pick
-**Galaxy** under Lull's settings. Requires Kanboard `>=1.2.47`, PHP `>=8.4` and Lull `>=0.1.0`.
+any of the galaxies under Lull's settings, or rotate them all. Requires Kanboard `>=1.2.47`, PHP `>=8.4` and Lull `>=0.1.0`.
 
 LullGalaxy has no settings, routes, tables or network requests. three.js comes from Lull, and every star,
 cloud and colour is generated in the browser.

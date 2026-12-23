@@ -1,0 +1,111 @@
+{
+    "id": "galaxy-muse",
+    "title": "Galaxy",
+    "brief": "A procedurally generated spiral galaxy: seeded arms, stars coloured by temperature, dust lanes, nebula glow, background parallax, differential rotation and an occasional cinematic camera flight.",
+    "rubric": [
+        {
+            "id": "spiral",
+            "text": "A recognisable spiral galaxy with a bulge and distinct arms, whose structure changes with the seed",
+            "weight": 3,
+            "check": "judge"
+        },
+        {
+            "id": "star-colour",
+            "text": "Star colours read as stellar temperatures",
+            "weight": 2,
+            "check": "judge"
+        },
+        {
+            "id": "dust-nebulae",
+            "text": "Dark dust lanes and glowing nebulae are visible and belong to the arms",
+            "weight": 2,
+            "check": "judge"
+        },
+        {
+            "id": "depth",
+            "text": "A background starfield adds depth without competing with the galaxy",
+            "weight": 1,
+            "check": "judge"
+        },
+        {
+            "id": "flight",
+            "text": "The camera flight is smooth and worth watching, with no jumps or clipping",
+            "weight": 2,
+            "check": "judge"
+        },
+        {
+            "id": "beauty",
+            "text": "Composition, light and colour: good enough to leave running on a display",
+            "weight": 3,
+            "check": "judge"
+        },
+        {
+            "id": "calm",
+            "text": "Restful: no flashing or fast motion, and no point grows to dominate the frame",
+            "weight": 2,
+            "check": "judge"
+        },
+        {
+            "id": "loads",
+            "text": "Loads through the contract and creates an instance",
+            "weight": 2,
+            "check": "auto"
+        },
+        {
+            "id": "no-errors",
+            "text": "No console, shader, page or onError errors",
+            "weight": 3,
+            "check": "auto"
+        },
+        {
+            "id": "deterministic",
+            "text": "The same seed and time give the same frame",
+            "weight": 2,
+            "check": "auto"
+        },
+        {
+            "id": "seed-varies",
+            "text": "A different seed gives a different scene",
+            "weight": 1,
+            "check": "auto"
+        },
+        {
+            "id": "no-leaks",
+            "text": "Nothing left after dispose, over 10 cycles",
+            "weight": 2,
+            "check": "auto"
+        },
+        {
+            "id": "stops-cleanly",
+            "text": "stop() leaves no frame scheduled",
+            "weight": 1,
+            "check": "auto"
+        },
+        {
+            "id": "reduced-motion",
+            "text": "Reduced motion changes at most half as much per frame as normal mode",
+            "weight": 2,
+            "check": "auto"
+        },
+        {
+            "id": "resize",
+            "text": "Resizing to a phone shape keeps drawing at the right buffer size",
+            "weight": 1,
+            "check": "auto"
+        },
+        {
+            "id": "non-blank",
+            "text": "Draws something",
+            "weight": 1,
+            "check": "auto"
+        }
+    ],
+    "budgets": {
+        "fpsMin": 50,
+        "frameMsP95": 12,
+        "drawCallsMax": 40,
+        "trianglesMax": 50000,
+        "heapGrowthMaxMB": 8,
+        "moduleKBMax": 100
+    }
+}
