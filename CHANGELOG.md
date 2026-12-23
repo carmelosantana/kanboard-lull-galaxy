@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — Unreleased
+## 0.1.0 — 2026-12-23
 
 - First version: the Galaxy saver for Lull. A seeded spiral galaxy with 2 to 5 trailing arms, blackbody star
   colours, dust lanes, nebulae, a parallax starfield, differential rotation that never winds the arms up, and
