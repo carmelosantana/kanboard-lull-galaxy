@@ -42,7 +42,7 @@ class PluginTest extends Base
 
     /** Every entry of the theme: id => [name, plays in rotation]. Out of rotation: the judges gave it under 60. */
     private const LINE_UP = [
-        'galaxy' => ['Galaxy (Opus)', true],
+        'galaxy' => ['Galaxy (Opus)', false],
         'galaxy-astra' => ['Galaxy (Astra)', true],
         'galaxy-fable' => ['Galaxy (Fable)', true],
         'galaxy-glm' => ['Galaxy (GLM)', false],
@@ -138,6 +138,7 @@ class PluginTest extends Base
             $this->assertSame([], $entry['errors'], $entry['id']);
             $this->assertSame([], $entry['warnings'], $entry['id']);
             $this->assertNotEmpty($entry['meta']['model'], $entry['id']);
+            $this->assertSame('v2', $entry['meta']['eval'], $entry['id'].': one eval version, so the scores compare');
             $this->assertSame($entry['meta']['score'] >= 60, $entry['rotation'], $entry['id']);
         }
     }

@@ -1,691 +1,527 @@
-// Galaxy screensaver: a seeded spiral galaxy drawn as GPU point sprites.
-// Everything (shape, stars, dust, glow, camera path) is a pure function of ctx.seed and ctx.clock time.
-
-const TAU = Math.PI * 2;
-const STREAM = 0.012; // extra angular speed of disc stars over the arm pattern, falls off with radius
-
-function mulberry32(a) {
-    let s = a >>> 0;
-    return () => {
-        s = (s + 0x6d2b79f5) | 0;
-        let t = Math.imul(s ^ (s >>> 15), 1 | s);
-        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-}
-
-function hash(seed, name) {
-    let h = (seed ^ 0x9e3779b9) >>> 0;
-    for (let i = 0; i < name.length; i++) h = Math.imul(h ^ name.charCodeAt(i), 0x01000193) >>> 0;
-    return (h ^ (h >>> 16)) >>> 0;
-}
-
-function gauss(rng) {
-    let u = 0;
-    while (u === 0) u = rng();
-    return Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * rng());
-}
-
-// Spectral classes: colour, relative size and relative light. Roughly M → O.
-const CLASSES = [
-    [1.00, 0.66, 0.44, 0.62, 0.42],
-    [1.00, 0.84, 0.64, 0.80, 0.66],
-    [1.00, 0.96, 0.88, 0.95, 0.88],
-    [0.98, 0.98, 1.00, 1.05, 1.00],
-    [0.82, 0.88, 1.00, 1.20, 1.18],
-    [0.67, 0.78, 1.00, 1.55, 1.42],
-    [0.59, 0.70, 1.00, 1.90, 1.60],
-];
-const WEIGHTS = {
-    arm: [0.36, 0.20, 0.11, 0.10, 0.10, 0.09, 0.04],
-    field: [0.50, 0.25, 0.12, 0.06, 0.05, 0.015, 0.005],
-    bulge: [0.52, 0.31, 0.14, 0.02, 0.01, 0, 0],
-    halo: [0.55, 0.30, 0.13, 0.02, 0, 0, 0],
-    knot: [0.22, 0.16, 0.12, 0.13, 0.14, 0.15, 0.08],
-};
-
-function pickClass(rng, table) {
-    const w = table;
-    let x = rng();
-    for (let i = 0; i < w.length; i++) {
-        x -= w[i];
-        if (x < 0) return i;
-    }
-    return 0;
-}
+// Galaxy: a seeded spiral galaxy of GPU star points, with dust lanes, nebula knots and a slow camera flight.
 
 const TIERS = {
-    low: { stars: 70000, dust: 6000, haze: 90, gas: 260, hii: 48, bg: 1200, halo: 0 },
-    medium: { stars: 170000, dust: 14000, haze: 180, gas: 620, hii: 90, bg: 2600, halo: 0 },
-    high: { stars: 320000, dust: 24000, haze: 280, gas: 1150, hii: 140, bg: 4200, halo: 360 },
+  low:    { stars: 150000,  nebula: 1700, dust: 5000,  bg: 1200 },
+  medium: { stars: 230000, nebula: 4200, dust: 12000, bg: 1900 },
+  high:   { stars: 420000, nebula: 7600, dust: 20000, bg: 2800 },
 };
+const REF_H = 810;       // look is tuned at this buffer height
+const REF_DIST = 10.5;   // and this camera distance
+const TAU = Math.PI * 2;
 
-const VERT = /* glsl */ `
-    uniform float uTime;
-    uniform float uStream;
-    uniform float uPattern;
-    uniform float uScale;
-    uniform float uMinPx;
-    uniform float uMaxPx;
-    uniform float uPx;
-    uniform float uDust;
-    uniform float uArms;
-    uniform float uTwist;
-    uniform float uWidth;
-    uniform float uSpin;
-    uniform float uRmax;
-    uniform float uSoft;
-    attribute vec3 aColor;
-    attribute vec2 aData;
-    varying vec3 vColor;
-    varying float vF;
+// Seeded streams: each part of the scene draws from its own, so adding stars never moves the dust.
+function hash(seed, name) {
+  let h = seed >>> 0;
+  for (let i = 0; i < name.length; i++) h = Math.imul(h ^ name.charCodeAt(i), 16777619) >>> 0;
+  return h;
+}
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const gauss = (r) => {
+  const u = Math.max(1e-9, r()), v = r();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * v);
+};
+const smooth = (x) => { x = Math.min(1, Math.max(0, x)); return x * x * x * (x * (x * 6 - 15) + 10); };
 
-    void main() {
-        float r = position.x;
-        float lr = log(max(r, 0.05));
-        float w = uTime * uSpin * (uPattern + uStream / (r + 1.5));
-        float ang = position.z + w;
-        vec3 p = vec3(r * cos(ang), position.y, r * sin(ang));
-        vec4 mv = modelViewMatrix * vec4(p, 1.0);
-        float dist = max(-mv.z, 0.001);
-
-        float s = aData.x * uScale / dist;
-        float f = 1.0;
-        if (s > uMaxPx) { f = uMaxPx / s; f *= f; }
-        if (s < uMinPx) { f = s / uMinPx; f *= f; }
-        float px = clamp(s, uMinPx, uMaxPx);
-
-        // dark dust lane on the upstream edge of each arm; it travels with the arm pattern
-        if (uDust > 0.0) {
-            float spacing = 6.2831853 / uArms;
-            float hsp = spacing * 0.5;
-            float sig = uWidth * (1.0 + 0.12 * r);
-            float ph = uSpin * (position.z + uTwist * lr) + w;
-            float d = mod(ph + hsp, spacing) - hsp;
-            float x = d * r + 0.5 * sig;
-            float lane = exp(-pow(x / (0.19 * sig), 2.0));
-            float fade = smoothstep(1.5, 2.8, r) * (1.0 - smoothstep(0.82, 0.97, r / uRmax));
-            f *= 1.0 - uDust * lane * fade;
-        }
-
-        // soft layers (glow, dust) fade out as the camera reaches them
-        f *= mix(1.0, smoothstep(0.35, 1.7, dist), uSoft);
-
-        vColor = aColor;
-        vF = f;
-        gl_Position = projectionMatrix * mv;
-        gl_PointSize = px * uPx;
-    }
-`;
-
-const FRAG = /* glsl */ `
-    uniform float uHard;
-    uniform float uDark;
-    uniform vec3 uDarkColor;
-    varying vec3 vColor;
-    varying float vF;
-
-    void main() {
-        vec2 q = gl_PointCoord * 2.0 - 1.0;
-        float d2 = dot(q, q);
-        if (d2 > 1.0) discard;
-        float soft = exp(-d2 * 3.0) * (1.0 - d2);
-        float hard = exp(-d2 * 16.0) + 0.16 * exp(-d2 * 3.5) * (1.0 - d2);
-        float i = mix(soft, hard, uHard) * vF;
-        vec3 c = mix(vColor * i, uDarkColor, uDark);
-        float a = mix(1.0, i, uDark);
-        gl_FragColor = vec4(c, a);
-    }
-`;
-
-const SKY_VERT = /* glsl */ `
-    varying vec2 vUv;
-    void main() {
-        vUv = position.xy;
-        gl_Position = vec4(position.xy, 1.0, 1.0);
-    }
-`;
-
-const SKY_FRAG = /* glsl */ `
-    uniform vec3 uMid;
-    uniform vec3 uEdge;
-    uniform vec2 uTilt;
-    varying vec2 vUv;
-    void main() {
-        vec2 q = vUv * vec2(1.0, 1.15) - uTilt;
-        float g = smoothstep(1.25, 0.0, length(q));
-        gl_FragColor = vec4(mix(uEdge, uMid, g), 1.0);
-    }
-`;
-
-function makeLayer(THREE, pos, color, data, count, opts) {
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-    geo.setAttribute('aColor', new THREE.BufferAttribute(color, 3));
-    geo.setAttribute('aData', new THREE.BufferAttribute(data, 2));
-    geo.setDrawRange(0, count);
-    const mat = new THREE.ShaderMaterial({
-        vertexShader: VERT,
-        fragmentShader: FRAG,
-        uniforms: Object.assign({
-            uTime: { value: 0 },
-            uStream: { value: 0 },
-            uPattern: { value: 0 },
-            uScale: { value: 500 },
-            uMinPx: { value: 1 },
-            uMaxPx: { value: 9 },
-            uPx: { value: 1 },
-            uDust: { value: 0 },
-            uArms: { value: 2 },
-            uTwist: { value: 0.3 },
-            uWidth: { value: 0.3 },
-            uSpin: { value: 1 },
-            uRmax: { value: 10 },
-            uSoft: { value: 0 },
-            uHard: { value: 1 },
-            uDark: { value: 0 },
-            uDarkColor: { value: new THREE.Color(0.004, 0.005, 0.011) },
-        }, opts.uniforms || {}),
-        transparent: true,
-        depthTest: false,
-        depthWrite: false,
-        blending: opts.additive === false ? THREE.NormalBlending : THREE.AdditiveBlending,
-    });
-    for (const k in opts.uniforms) mat.uniforms[k] = { value: opts.uniforms[k] };
-    const pts = new THREE.Points(geo, mat);
-    pts.frustumCulled = false;
-    pts.renderOrder = opts.order;
-    return pts;
+// Blackbody colour by temperature (K), as a 96-step table from 2500 K to 40000 K (log scale).
+function blackbodyTable() {
+  const out = new Float32Array(96 * 3);
+  for (let i = 0; i < 96; i++) {
+    const t = 2500 * Math.pow(16, i / 95) / 100; // in hundreds of K
+    const r = t <= 66 ? 1 : Math.min(1, 1.292936 * Math.pow(t - 60, -0.1332047));
+    const g = t <= 66 ? Math.min(1, Math.max(0, 0.390081 * Math.log(t) - 0.631841))
+      : Math.min(1, Math.max(0, 1.129891 * Math.pow(t - 60, -0.0755148)));
+    const b = t >= 66 ? 1 : t <= 19 ? 0 : Math.min(1, Math.max(0, 0.543207 * Math.log(t - 10) - 1.196254));
+    out.set([r, g, b], i * 3);
+  }
+  return out;
+}
+const BB = blackbodyTable();
+function tempColor(k, out, o) {
+  const f = Math.min(95.99, Math.max(0, Math.log(k / 2500) / Math.log(16) * 95));
+  const i = Math.floor(f), u = f - i;
+  for (let c = 0; c < 3; c++) out[o + c] = BB[i * 3 + c] * (1 - u) + BB[(i + 1) * 3 + c] * u;
 }
 
-function buildScene(THREE, ctx) {
-    const seed = ctx.seed >>> 0;
-    const q = TIERS[ctx.quality] || TIERS.medium;
-    const R = 10;
+const NOISE = `
+float hash21(vec2 p){ p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+float vnoise(vec2 p){ vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash21(i), hash21(i + vec2(1, 0)), f.x), mix(hash21(i + vec2(0, 1)), hash21(i + vec2(1, 1)), f.x), f.y); }`;
 
-    const shape = mulberry32(hash(seed, 'shape'));
-    const armPick = shape();
-    const arms = armPick < 0.55 ? 2 : armPick < 0.82 ? 3 : 4;
-    const spin = shape() < 0.5 ? -1 : 1;
-    // total wind of an arm, in radians, from the inner disc to the rim
-    const wrap = (arms === 2 ? 2.1 + 1.1 * shape() : arms === 3 ? 1.7 + 0.7 * shape() : 1.5 + 0.6 * shape());
-    const rIn = 1.3;
-    const twist = wrap / Math.log(R / rIn);
-    const width = 0.24 + 0.10 * shape();
-    const bulge = 0.80 + 0.5 * shape();
-    const pattern = 0.0035 + 0.0015 * shape();
-    const rScale = 0.30 + 0.07 * shape();
-    const hSign = -spin * twist;
-    const spacing = TAU / arms;
-    const armPhase = (r, k) => k * spacing + hSign * Math.log(Math.max(r, rIn * 0.3) / rIn);
-    // young clusters strung along the arms: most hot blue stars are born in these knots
-    const krng = mulberry32(hash(seed, 'knots'));
-    const knots = [];
-    const nKnots = 26 + Math.floor(krng() * 22);
-    for (let i = 0; i < nKnots; i++) {
-        const k = Math.floor(krng() * arms);
-        knots.push([2.0 + (0.95 * R - 2.0) * Math.pow(krng(), 0.9), k, spin * (krng() * 2 - 1) * 0.3, 0.10 + 0.14 * krng()]);
-    }
+// Points shrink and grow with distance; a clamped sprite keeps its total light, never its size.
+const POINT_VERT = `
+uniform float uScale; uniform float uInt; uniform float uCap; uniform float uNear;
+uniform float uTime; uniform float uShearAmp; uniform float uShearW;
+attribute vec3 aColor;
+attribute vec4 aStar;
+varying vec3 vColor; varying float vI; varying float vHero; varying float vSeed;
+void main() {
+  vec3 p = position;
+  if (uShearAmp > 0.0) {
+    float ang = uShearAmp * (1.1 / (length(p.xy) + 0.75)) * sin(uTime * uShearW);
+    float c = cos(ang), s = sin(ang);
+    p.xy = mat2(c, -s, s, c) * p.xy;
+  }
+  vec4 mv = modelViewMatrix * vec4(p, 1.0);
+  float dist = max(0.05, -mv.z);
+  float intended = aStar.x * uScale / dist;
+  float size = clamp(intended, 1.0, aStar.z > 0.5 ? uCap * 2.0 : uCap);
+  // Too small to see whole: keep its light. Too big (the camera has come close): stay a point.
+  float keep = intended < size ? (intended / size) * (intended / size) : pow(size / intended, 1.3);
+  vI = aStar.y * uInt * keep * smoothstep(uNear * 0.45, uNear, dist);
+  vColor = aColor; vHero = aStar.z; vSeed = aStar.w;
+  gl_PointSize = size;
+  gl_Position = projectionMatrix * mv;
+}`;
 
-    const params = {
-        uArms: arms,
-        uTwist: hSign,
-        uWidth: width,
-        uSpin: spin,
-        uRmax: R,
-        uPattern: pattern,
-    };
+const STAR_FRAG = `
+varying vec3 vColor; varying float vI; varying float vHero; varying float vSeed;
+void main() {
+  vec2 d = (gl_PointCoord - 0.5) * 2.0;
+  float r2 = dot(d, d);
+  if (r2 > 1.0) discard;
+  float a = (exp(-r2 * 2.4) + 0.12 * exp(-r2 * 0.9)) * smoothstep(1.0, 0.6, r2);
+  if (vHero > 0.5) {
+    float x = abs(d.x), y = abs(d.y);
+    a += (pow(max(0.0, 1.0 - y), 12.0) * max(0.0, 1.0 - x) + pow(max(0.0, 1.0 - x), 12.0) * max(0.0, 1.0 - y)) * 0.3 * smoothstep(1.0, 0.7, r2);
+  }
+  gl_FragColor = vec4(vColor * a * vI, 1.0);
+}`;
 
-    // ---- stars -------------------------------------------------------------------------
-    const srng = mulberry32(hash(seed, 'stars'));
-    const n = q.stars;
-    const sPos = new Float32Array(n * 3);
-    const sCol = new Float32Array(n * 3);
-    const sDat = new Float32Array(n * 2);
-    const bright = [];
-    const discR = () => -rScale * R * Math.log(1 - srng() * (1 - Math.exp(-1 / rScale)));
-    const globulars = [];
-    const ng = 9 + Math.floor(srng() * 9);
-    for (let g = 0; g < ng; g++) {
-        const a = srng() * TAU;
-        const rad = R * (1.15 + 0.8 * srng());
-        globulars.push([Math.cos(a) * rad, (srng() * 2 - 1) * R * (0.25 + 0.5 * srng()), Math.sin(a) * rad, 0.16 + 0.14 * srng()]);
-    }
-    const nGlob = Math.floor(n * 0.012 / ng);
-    let gi = 0;
-    for (let i = 0; i < n; i++) {
-        let r, y, th, cls, table, lum = 1, sizeMul = 1;
-        const isGlob = gi < ng * nGlob;
-        const u = srng();
-        if (isGlob) {
-            const g = globulars[Math.floor(gi / nGlob)];
-            const gs = g[3];
-            let x = gauss(srng) * gs, yy = gauss(srng) * gs * 0.9, z = gauss(srng) * gs;
-            const d2 = x * x + yy * yy + z * z;
-            const rr = Math.hypot(g[0] + x, g[2] + z);
-            sPos[i * 3] = rr;
-            sPos[i * 3 + 1] = g[1] + yy;
-            sPos[i * 3 + 2] = Math.atan2(g[2] + z, g[0] + x);
-            cls = pickClass(srng, WEIGHTS.halo);
-            lum = 0.9 * Math.exp(-d2 / (gs * gs) * 1.5);
-            table = WEIGHTS.halo;
-            sizeMul = 0.85;
-            gi++;
-        } else if (u < 0.12) {
-            // bulge: old, warm stars in a flattened ellipsoid
-            let x, yy, z;
-            do {
-                x = gauss(srng) * bulge;
-                yy = gauss(srng) * bulge * 0.52;
-                z = gauss(srng) * bulge;
-            } while (x * x + yy * yy + z * z > 9 * bulge * bulge || (x === 0 && z === 0));
-            r = Math.hypot(x, z);
-            y = yy;
-            th = Math.atan2(z, x);
-            cls = pickClass(srng, WEIGHTS.bulge);
-            lum = 0.34;
-            sizeMul = 0.8;
-        } else {
-            const knot = srng() < 0.26;
-            r = discR();
-            const sig = width * (1 + 0.10 * r);
-            if (knot && r > 1.8 && r < 0.95 * R) {
-                const kn = knots[Math.floor(srng() * knots.length)];
-                r = Math.min(0.97 * R, Math.max(1.6, kn[0] + gauss(srng) * kn[3] * 1.6));
-                th = armPhase(r, kn[1]) + kn[2] * sig / r + gauss(srng) * (kn[3] * 0.9) / r;
-                table = WEIGHTS.knot;
-                lum = 0.9;
-            } else if (srng() < 0.80 * Math.min(1, Math.max(0, (r - 1.0) / 1.4))) {
-                const k = Math.floor(srng() * arms);
-                const wide = srng() < 0.2 ? 2.4 : 1;
-                th = armPhase(r, k) + gauss(srng) * (sig / r) * wide + spin * (0.45 * sig) / r;
-                table = WEIGHTS.arm;
-            } else {
-                th = srng() * TAU;
-                table = WEIGHTS.field;
-                lum = 0.85;
-            }
-            y = gauss(srng) * (0.05 + 0.05 * Math.max(0, r / R - 0.45)) * (0.7 + 0.6 * bulge / 1.1);
-            cls = pickClass(srng, table);
-        }
-        const c = CLASSES[cls];
-        const jitter = 0.92 + 0.16 * srng();
-        const b = (0.5 + 0.9 * srng()) * lum * 1.5;
-        sCol[i * 3] = c[0] * jitter * b;
-        sCol[i * 3 + 1] = c[1] * jitter * b;
-        sCol[i * 3 + 2] = c[2] * b;
-        const sz = c[3] * sizeMul * (0.8 + 0.4 * srng()) * 0.024;
-        sDat[i * 2] = sz;
-        sDat[i * 2 + 1] = 0;
-        if (cls >= 5 && r > 0.32 * R && r < 0.78 * R && bright.length < 400 && srng() < 0.35) {
-            bright.push({ r, y, th, kind: 1, c, sz });
-        }
-        if (!isGlob) {
-            sPos[i * 3] = r;
-            sPos[i * 3 + 1] = y;
-            sPos[i * 3 + 2] = th;
-        }
-    }
+const NEBULA_FRAG = `
+${NOISE}
+varying vec3 vColor; varying float vI; varying float vSeed;
+void main() {
+  vec2 d = (gl_PointCoord - 0.5) * 2.0;
+  float r2 = dot(d, d);
+  if (r2 > 1.0) discard;
+  float n = vnoise(d * 1.9 + vSeed) * 0.65 + vnoise(d * 4.1 - vSeed) * 0.35;
+  float a = exp(-r2 * 1.6) * (0.3 + 1.1 * n * n) * smoothstep(1.0, 0.35, r2);
+  gl_FragColor = vec4(vColor * a * vI, 1.0);
+}`;
 
-    const starObj = makeLayer(THREE, sPos, sCol, sDat, n, {
-        order: 2,
-        uniforms: Object.assign({}, params, { uStream: STREAM, uDust: 0.5, uHard: 1 }),
-    });
+// Dust never adds light: each sprite multiplies what is behind it toward a dim reddish brown.
+const DUST_FRAG = `
+${NOISE}
+varying float vI; varying float vSeed;
+void main() {
+  vec2 d = (gl_PointCoord - 0.5) * 2.0;
+  float r2 = dot(d, d);
+  if (r2 > 1.0) discard;
+  float n = vnoise(d * 2.6 + vSeed) * 0.6 + vnoise(d * 6.3 - vSeed) * 0.4;
+  float m = exp(-r2 * 1.9) * (0.15 + 1.6 * n * n) * smoothstep(1.0, 0.35, r2) * vI;
+  gl_FragColor = vec4(mix(vec3(1.0), vec3(0.32, 0.21, 0.17), clamp(m, 0.0, 0.6)), 1.0);
+}`;
 
-    // ---- glow: core, disc haze, arm gas and pink HII regions (rigid with the pattern) -----
-    const grng = mulberry32(hash(seed, 'glow'));
-    const nGlow = q.haze + q.gas + q.hii * 2 + q.halo + 46;
-    const gPos = new Float32Array(nGlow * 3);
-    const gCol = new Float32Array(nGlow * 3);
-    const gDat = new Float32Array(nGlow * 2);
-    const nebulae = [];
-    let gc = 0;
-    const pushGlow = (r, y, th, cr, cg, cb, size) => {
-        gPos[gc * 3] = r; gPos[gc * 3 + 1] = y; gPos[gc * 3 + 2] = th;
-        gCol[gc * 3] = cr; gCol[gc * 3 + 1] = cg; gCol[gc * 3 + 2] = cb;
-        gDat[gc * 2] = size;
-        gc++;
-    };
-    // core
-    pushGlow(0.001, 0, 0, 1.0, 0.70, 0.42, 0.5);
-    for (let i = 0; i < 45; i++) {
-        const r = Math.abs(gauss(grng)) * 0.42 * bulge;
-        pushGlow(Math.max(r, 0.001), gauss(grng) * 0.2 * bulge, grng() * TAU,
-            1.0 * 0.022, 0.76 * 0.022, 0.46 * 0.022, (0.5 + 1.9 * grng()) * bulge);
-    }
-    // smooth disc haze
-    for (let i = 0; i < q.haze; i++) {
-        const r = -0.3 * R * Math.log(1 - grng() * (1 - Math.exp(-1 / 0.3)));
-        pushGlow(Math.max(r, 0.05), gauss(grng) * 0.05, grng() * TAU, 0.72 * 0.030, 0.62 * 0.030, 0.70 * 0.030, 0.9 + 1.3 * grng());
-    }
-    // arm gas
-    for (let i = 0; i < q.gas; i++) {
-        const r = 1.6 + (0.92 * R - 1.6) * Math.pow(grng(), 1.5);
-        const k = Math.floor(grng() * arms);
-        const sig = width * (1 + 0.12 * r);
-        const off = gauss(grng) * (sig * 1.1) / r;
-        pushGlow(r, gauss(grng) * 0.04, armPhase(r, k) + spin * (off + 0.35 * sig / r), 0.40 * 0.10, 0.50 * 0.10, 0.70 * 0.10, 0.55 + 0.9 * grng());
-    }
-    // HII regions
-    for (let i = 0; i < q.hii; i++) {
-        const r = 2.8 + (0.9 * R - 2.8) * Math.pow(grng(), 1.1);
-        const k = Math.floor(grng() * arms);
-        const sig = width * (1 + 0.12 * r);
-        const th = armPhase(r, k) + spin * (gauss(grng) * 0.5 * sig + 0.3 * sig) / r;
-        const y = gauss(grng) * 0.035;
-        const s = 0.22 + 0.34 * grng();
-        const b = 0.10 + 0.10 * grng();
-        pushGlow(r, y, th, 1.0 * b, 0.36 * b, 0.46 * b, s);
-        pushGlow(r, y, th, 1.0 * b * 1.9, 0.52 * b * 1.9, 0.56 * b * 1.9, s * 0.3);
-        nebulae.push({ r, y, th, kind: 0 });
-    }
-    // halos of the hottest stars (high tier): the cheap stand-in for a bloom pass
-    const haloN = Math.min(q.halo, bright.length);
-    for (let i = 0; i < haloN; i++) {
-        const st = bright[Math.floor(i * bright.length / haloN)];
-        pushGlow(st.r, st.y, st.th, st.c[0] * 0.10, st.c[1] * 0.10, st.c[2] * 0.10, 0.14 + 0.12 * grng());
-    }
-    const glowObj = makeLayer(THREE, gPos, gCol, gDat, gc, {
-        order: 1,
-        uniforms: Object.assign({}, params, { uStream: 0, uDust: 0.85, uHard: 0, uMinPx: 2, uMaxPx: 260, uSoft: 1 }),
-    });
+const GLOW_VERT = `
+uniform float uSize;
+varying vec2 vUv;
+void main() {
+  vUv = position.xy;
+  vec4 mv = modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+  mv.xy += position.xy * uSize;
+  gl_Position = projectionMatrix * mv;
+}`;
+const GLOW_FRAG = `
+uniform vec3 uColor; uniform float uInt;
+varying vec2 vUv;
+void main() {
+  float r2 = dot(vUv, vUv);
+  if (r2 > 1.0) discard;
+  float a = (exp(-r2 * 3.2) * 0.55 + exp(-r2 * 16.0) * 1.3 + exp(-r2 * 1.1) * 0.14) * smoothstep(1.0, 0.5, r2);
+  gl_FragColor = vec4(uColor * a * uInt, 1.0);
+}`;
 
-    // ---- dust: dark soft sprites sitting in the lanes ----------------------------------
-    const drng = mulberry32(hash(seed, 'dust'));
-    const nDust = q.dust;
-    const dPos = new Float32Array(nDust * 3);
-    const dCol = new Float32Array(nDust * 3);
-    const dDat = new Float32Array(nDust * 2);
-    for (let i = 0; i < nDust; i++) {
-        const r = 2.0 + (0.92 * R - 2.0) * Math.pow(drng(), 0.8);
-        const k = Math.floor(drng() * arms);
-        const sig = width * (1 + 0.12 * r);
-        const off = (-0.5 * sig + gauss(drng) * 0.3 * sig) / r;
-        dPos[i * 3] = r;
-        dPos[i * 3 + 1] = gauss(drng) * 0.035;
-        dPos[i * 3 + 2] = armPhase(r, k) + spin * off;
-        dCol[i * 3] = 1; dCol[i * 3 + 1] = 1; dCol[i * 3 + 2] = 1;
-        dDat[i * 2] = 0.10 + 0.18 * drng();
-        dDat[i * 2 + 1] = 0.02 + 0.05 * drng();
-    }
-    const dustObj = makeLayer(THREE, dPos, dCol, dDat, nDust, {
-        order: 3,
-        additive: false,
-        uniforms: Object.assign({}, params, { uStream: 0, uHard: 0, uDark: 1, uMinPx: 2, uMaxPx: 260, uSoft: 1 }),
-    });
-
-    // ---- background starfield ---------------------------------------------------------
-    const brng = mulberry32(hash(seed, 'sky'));
-    const nBg = q.bg;
-    const bPos = new Float32Array(nBg * 3);
-    const bCol = new Float32Array(nBg * 3);
-    const bDat = new Float32Array(nBg * 2);
-    for (let i = 0; i < nBg; i++) {
-        const c = 2 * brng() - 1;
-        const s = Math.sqrt(1 - c * c);
-        const a = brng() * TAU;
-        const rad = 300;
-        const cls = pickClass(brng, WEIGHTS.field);
-        const cc = CLASSES[cls];
-        const b = (0.25 + 0.75 * Math.pow(brng(), 3)) * (cls >= 5 ? 1.3 : 1);
-        bPos[i * 3] = rad;
-        bPos[i * 3 + 1] = c * rad;
-        bPos[i * 3 + 2] = Math.atan2(s * Math.sin(a), s * Math.cos(a));
-        bCol[i * 3] = cc[0] * b; bCol[i * 3 + 1] = cc[1] * b; bCol[i * 3 + 2] = cc[2] * b;
-        bDat[i * 2] = 0.45 + 0.75 * Math.pow(brng(), 2.5);
-        bDat[i * 2 + 1] = 0;
-    }
-    const bgObj = makeLayer(THREE, bPos, bCol, bDat, nBg, {
-        order: -5,
-        uniforms: { uStream: 0, uPattern: 0, uHard: 1, uMinPx: 0.9, uMaxPx: 3.4 },
-    });
-
-    // ---- sky gradient -----------------------------------------------------------------
-    const skyGeo = new THREE.PlaneGeometry(2, 2);
-    const skyMat = new THREE.ShaderMaterial({
-        vertexShader: SKY_VERT,
-        fragmentShader: SKY_FRAG,
-        uniforms: {
-            uMid: { value: new THREE.Color(0.011, 0.013, 0.024) },
-            uEdge: { value: new THREE.Color(0.0015, 0.002, 0.004) },
-            uTilt: { value: new THREE.Vector2(0, 0) },
-        },
-        depthTest: false,
-        depthWrite: false,
-    });
-    const sky = new THREE.Mesh(skyGeo, skyMat);
-    sky.frustumCulled = false;
-    sky.renderOrder = -10;
-
-    const objects = [sky, bgObj, glowObj, starObj, dustObj];
-    const camera = { arms, twist: hSign, bulge, pattern, spin };
-
-    return { objects, params, bright, nebulae, counts: { stars: n, glow: gc, dust: nDust, background: nBg } };
-}
-
-function smoother(x) {
-    x = Math.min(1, Math.max(0, x));
-    return x * x * x * (x * (x * 6 - 15) + 10);
-}
-
-function posOf(target, t, spin, pattern, stream) {
-    const ang = target.th + spin * (pattern + stream / (target.r + 1.5)) * t;
-    return [target.r * Math.cos(ang), target.y, target.r * Math.sin(ang)];
-}
-
-const mix3 = (a, b, k) => [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
-
-const FLIGHT = { period: 64, start: 5, arrive: 23, leave: 39, end: 57 };
+const BG_VERT = `
+uniform float uAspect;
+varying vec2 vUv; varying vec2 vDir;
+void main() {
+  vUv = position.xy;
+  vDir = position.xy * vec2(uAspect, 1.0);
+  gl_Position = vec4(position.xy, 0.9999, 1.0);
+}`;
+const BG_FRAG = `
+${NOISE}
+uniform float uAspect;
+varying vec2 vUv; varying vec2 vDir;
+void main() {
+  vec2 p = vDir;
+  float n = vnoise(p * 1.6 + 3.1) * 0.62 + vnoise(p * 3.7 - 1.7) * 0.38;
+  vec3 base = vec3(0.008, 0.011, 0.022);
+  vec3 haze = mix(vec3(0.030, 0.022, 0.060), vec3(0.012, 0.030, 0.048), vnoise(p * 0.9 + 7.3));
+  float glow = smoothstep(0.38, 0.95, n) * 0.75 + 0.25;
+  float fall = 1.0 - 0.55 * dot(p * 0.62, p * 0.62);
+  gl_FragColor = vec4(base + haze * glow * fall, 1.0);
+}`;
 
 export default {
-    id: 'galaxy',
-    async create(canvas, ctx) {
-        const THREE = ctx.THREE;
-        const renderer = new THREE.WebGLRenderer({
-            canvas, antialias: false, alpha: false, stencil: false, depth: false, powerPreference: 'high-performance',
-        });
-        renderer.setPixelRatio(ctx.pixelRatio);
-        renderer.setClearColor(0x000000, 1);
+  id: 'galaxy',
+  async create(canvas, ctx) {
+    const { THREE, clock } = ctx;
+    const tier = TIERS[ctx.quality] ?? TIERS.medium;
+    const seed = ctx.seed >>> 0;
+    const speed = ctx.reducedMotion ? 0.012 : 1;
 
-        const built = buildScene(THREE, ctx);
-        const scene = new THREE.Scene();
-        for (const o of built.objects) scene.add(o);
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: 'high-performance' });
+    renderer.setPixelRatio(ctx.pixelRatio);
+    renderer.setClearColor(0x000000, 1);
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(46, 16 / 9, 0.05, 600);
+    camera.position.set(0, 3, REF_DIST);
+    const look = new THREE.Vector3();
+    const up = new THREE.Vector3(0, 1, 0);
 
-        const camera = new THREE.PerspectiveCamera(50, 16 / 9, 0.05, 2000);
-        const pr = ctx.pixelRatio || 1;
-        const gl = renderer.getContext();
-        const range = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE);
-        const hwMax = (range && range[1]) || 256;
+    // ---- Seeded structure -------------------------------------------------
+    const g = mulberry32(hash(seed, 'galaxy'));
+    const arms = [2, 2, 2, 2, 2, 3, 3, 4][Math.floor(g() * 8)];
+    const dir = g() < 0.5 ? -1 : 1;
+    const twist = (2.5 + g() * 1.5) * (arms === 4 ? 0.78 : 1);
+    const bulge = 0.5 + g() * 0.38;
+    const armPhase = g() * TAU;
+    const armWeight = [];
+    for (let i = 0; i < arms; i++) armWeight.push(0.65 + g() * 0.7);
+    let weightSum = 0;
+    for (const w of armWeight) weightSum += w;
+    const tilt = 1.22 + g() * 0.14;           // from face-on
+    const roll = (g() - 0.5) * 0.7;
+    const spinPeriod = 300 + g() * 140;       // seconds per turn of the pattern
+    const home = { az: (g() - 0.5) * 0.5, el: 0.22 + g() * 0.1, dist: 1.1 + g() * 0.1 };
 
-        const spin = built.params.uSpin;
-        const pattern = built.params.uPattern;
-        const reduced = !!ctx.reducedMotion;
-        const timeScale = reduced ? 0.05 : 1;
-        const seed = ctx.seed >>> 0;
+    const galaxy = new THREE.Group();
+    galaxy.rotation.order = 'XYZ';
+    galaxy.rotation.x = -(Math.PI / 2 - tilt);
+    scene.add(galaxy);
 
-        // wide view: a slow orbit, seeded per galaxy
-        const crng = mulberry32(hash(seed, 'camera'));
-        const az0 = crng() * TAU;
-        const el0 = 0.50 + 0.42 * crng();
-        const dist0 = 16.5 + 2.0 * crng();
-        const offX = (crng() * 2 - 1) * 1.0;
-        const offY = 0.2 + 0.6 * crng();
-        const bob = crng() * TAU;
+    const armAngle = (arm, r) => armPhase + (arm * TAU) / arms + dir * twist * Math.log(1 + r / 0.8);
+    const pickArm = (r) => {
+      let x = r() * weightSum;
+      for (let i = 0; i < arms; i++) { x -= armWeight[i]; if (x <= 0) return i; }
+      return arms - 1;
+    };
 
-        // flight targets: hot star systems and nebulae on the arms
-        const targets = [];
-        const br = built.bright;
-        const step = Math.max(1, Math.floor(br.length / 6));
-        for (let i = 0; i < br.length && targets.length < 6; i += step) targets.push(br[i]);
-        const ne = built.nebulae;
-        const nstep = Math.max(1, Math.floor(ne.length / 5));
-        for (let i = 0; i < ne.length && targets.length < 11; i += nstep) targets.push(ne[i]);
-        if (!targets.length) targets.push({ r: 5, y: 0, th: 0, kind: 1 });
-        const targetOffset = Math.floor(crng() * 4096);
+    // Nebula knots and bright lone stars: the places a flight can go.
+    const knots = [];
+    const heroes = [];
+    const kr = mulberry32(hash(seed, 'knots'));
+    const knotCount = 22 + Math.floor(kr() * 16);
+    for (let i = 0; i < knotCount; i++) {
+      const u = kr();
+      const r = 1.0 + Math.pow(u, 1.7) * 4.0;
+      const arm = pickArm(kr);
+      const a = armAngle(arm, r) + 0.06 + gauss(kr) * 0.05;
+      knots.push({ r, a, x: r * Math.cos(a), y: r * Math.sin(a), arm, size: 0.1 + kr() * 0.12, kind: kr() });
+    }
 
-        const flightCache = new Map();
-        const flightParams = (cycle) => {
-            let f = flightCache.get(cycle);
-            if (f) return f;
-            if (flightCache.size > 4) flightCache.clear();
-            const r = mulberry32(hash((seed + Math.imul(cycle, 0x9e3779b1)) >>> 0, 'flight'));
-            const pick = r();
-            const mode = pick < 0.45 ? 0 : pick < 0.8 ? 1 : 2;
-            f = {
-                mode,
-                d: 2.6 + 0.9 * r(),
-                el: 0.42 + 0.22 * r(),
-                az: mode === 1 ? (r() < 0.5 ? 1 : -1) * (Math.PI / 2 + 0.25 * r()) : mode === 2 ? Math.PI + 0.4 * r() : (r() * 2 - 1) * 0.5,
-                sway: (r() * 2 - 1) * 0.16,
-                lookMix: 0.35 + 0.3 * r(),
-            };
-            flightCache.set(cycle, f);
-            return f;
-        };
+    // ---- Stars --------------------------------------------------------------
+    const n = tier.stars;
+    const pos = new Float32Array(n * 3);
+    const col = new Float32Array(n * 3);
+    const star = new Float32Array(n * 4);
+    const sr = mulberry32(hash(seed, 'stars'));
+    const bulgeShare = 0.2;
+    const brightScale = Math.min(1.25, Math.pow(420000 / n, 0.8) * 0.95);
+    for (let i = 0; i < n; i++) {
+      let x = 0, y = 0, z, t, lum, size, hero = 0;
+      if (sr() < bulgeShare) {
+        // Old population: a flattened, warm sphere.
+        const u = Math.pow(sr(), 0.62);
+        const th = sr() * TAU, ph = Math.acos(2 * sr() - 1);
+        const rr = u * bulge * 1.55;
+        x = rr * Math.sin(ph) * Math.cos(th); y = rr * Math.sin(ph) * Math.sin(th); z = rr * Math.cos(ph) * 0.62;
+        t = 3000 + Math.pow(sr(), 1.6) * 2800;
+        lum = 0.045 + Math.pow(sr(), 2.2) * 0.15;
+        size = 0.85 + sr() * 0.5;
+      } else {
+        let clustered = false;
+        let r = 0.38 - Math.log(1 - sr()) * 1.3;
+        if (r > 5.2) r = 0.6 + sr() * 4.5;
+        const u = sr();
+        const onArm = u < 0.74;
+        let a;
+        if (onArm) {
+          const arm = pickArm(sr);
+          a = armAngle(arm, r) + gauss(sr) * (0.085 + r * 0.016) + 0.05;
+          r *= 1 + gauss(sr) * 0.075;
+          // A share of arm stars sit in tight young clusters strung along the arm.
+          if (sr() < 0.17) {
+            clustered = true;
+            const k = knots[Math.floor(sr() * knots.length)];
+            const s = k.size * (0.5 + r / 5);
+            const dx = gauss(sr) * s * 2.2, dy = gauss(sr) * s * 2.2;
+            const ca = Math.cos(k.a), sa = Math.sin(k.a);
+            x = k.x + ca * dx - sa * dy; y = k.y + sa * dx + ca * dy;
+            r = Math.hypot(x, y); a = Math.atan2(y, x);
+          }
+          if (sr() < 0.52) t = 7000 + Math.pow(sr(), 2) * 23000;      // young, hot
+          else t = 3400 + sr() * 4300;
+        } else {
+          a = sr() * TAU;
+          t = 3200 + Math.pow(sr(), 1.3) * 3600;
+        }
+        if (sr() < 0.05) t = 2900 + sr() * 800;                         // red giants
+        if (!clustered) { x = r * Math.cos(a); y = r * Math.sin(a); }
+        z = gauss(sr) * (0.028 + r * 0.011);
+        lum = 0.09 + Math.pow(sr(), 3) * 0.3;
+        size = 0.8 + sr() * 0.5;
+        if (t < 3600 && sr() < 0.6) { lum *= 2.2; size = 1.5 + sr() * 0.9; }
+        if (t > 9000) lum *= 1.25;
+        if (sr() < 0.014) { lum = 0.42 + sr() * 0.62; size = 1.4 + sr() * 0.9; }  // the bright ones that show colour
+        if (r > 2.2 && r < 4.6 && sr() < 0.004 && heroes.length < 48) {
+          hero = 1; lum = 2.0 + sr() * 1.2; size = 2.0 + sr() * 0.8;
+          heroes.push({ x, y, z });
+        }
+      }
+      pos.set([x, y, z], i * 3);
+      tempColor(t, col, i * 3);
+      star.set([size, lum * brightScale, hero, sr()], i * 4);
+    }
+    const starGeo = new THREE.BufferGeometry();
+    starGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    starGeo.setAttribute('aColor', new THREE.BufferAttribute(col, 3));
+    starGeo.setAttribute('aStar', new THREE.BufferAttribute(star, 4));
 
-        let width = 16;
-        let height = 540;
-        let aspect = 16 / 9;
-        let fit = 1;
-        let handle = 0;
-        let started = false;
-        const vPos = new THREE.Vector3();
-        const vLook = new THREE.Vector3();
+    // ---- Nebula glow: broad arm haze, then coloured knots on the arm ridges --------
+    const nn = tier.nebula;
+    const npos = new Float32Array(nn * 3), ncol = new Float32Array(nn * 3), nstar = new Float32Array(nn * 4);
+    const nr = mulberry32(hash(seed, 'nebula'));
+    const hazeShare = 0.46;
+    for (let i = 0; i < nn; i++) {
+      let x, y, z, c, size, inten;
+      if (nr() < hazeShare) {
+        const r = 0.7 + Math.pow(nr(), 1.5) * 4.3;
+        const a = armAngle(pickArm(nr), r) + gauss(nr) * (0.07 + r * 0.012) + 0.06;
+        x = r * Math.cos(a); y = r * Math.sin(a); z = 0;
+        const k = 0.5 + nr() * 0.5;
+        c = [0.36 * k + 0.1, 0.5 * k + 0.1, 0.95 * k + 0.1];
+        size = 26 + nr() * 26; inten = 0.13;
+      } else {
+        const k = knots[Math.floor(nr() * knots.length)];
+        const s = k.size * (0.6 + k.r / 4.5);
+        const dx = gauss(nr) * s * 1.9, dy = gauss(nr) * s * 1.9;
+        x = k.x + dx; y = k.y + dy; z = 0;
+        const kind = nr();
+        if (kind < 0.52) c = [1.0, 0.38, 0.46];          // hydrogen, glowing red
+        else if (kind < 0.74) c = [0.95, 0.42, 0.75];    // rose
+        else if (kind < 0.92) c = [0.35, 0.6, 1.0];      // blue reflection
+        else c = [0.5, 0.95, 0.8];                        // teal
+        size = 17 + nr() * 24; inten = 0.055 + nr() * 0.09;
+      }
+      npos.set([x, y, z], i * 3); ncol.set(c, i * 3); nstar.set([size, inten, 0, nr() * 40], i * 4);
+    }
+    const nebulaGeo = new THREE.BufferGeometry();
+    nebulaGeo.setAttribute('position', new THREE.BufferAttribute(npos, 3));
+    nebulaGeo.setAttribute('aColor', new THREE.BufferAttribute(ncol, 3));
+    nebulaGeo.setAttribute('aStar', new THREE.BufferAttribute(nstar, 4));
 
-        const setScale = () => {
-            const scale = height / (2 * Math.tan((camera.fov * Math.PI / 180) / 2));
-            const softMax = Math.min(240, hwMax / pr);
-            for (const o of built.objects) {
-                const u = o.material.uniforms;
-                if (!u || !u.uScale) continue;
-                u.uScale.value = scale;
-                u.uPx.value = pr;
-                if (o.material.blending === THREE.AdditiveBlending && u.uHard.value < 0.5) u.uMaxPx.value = softMax;
-                else if (u.uDark.value > 0.5) u.uMaxPx.value = softMax;
-                else u.uMaxPx.value = Math.min(7.5, hwMax / pr);
-            }
-        };
+    // ---- Dust: dark filaments on the inner edge of each arm -------------------------
+    const dn = tier.dust;
+    const dpos = new Float32Array(dn * 3), dcol = new Float32Array(dn * 3), dstar = new Float32Array(dn * 4);
+    const dr = mulberry32(hash(seed, 'dust'));
+    for (let i = 0; i < dn; i++) {
+      const r = 0.9 + Math.pow(dr(), 1.25) * 4.5;
+      const arm = pickArm(dr);
+      const a = armAngle(arm, r) - 0.1 - 0.16 / r + gauss(dr) * (0.024 + r * 0.004);
+      const rr = r * (1 + gauss(dr) * 0.022);
+      dpos.set([rr * Math.cos(a), rr * Math.sin(a), 0], i * 3);
+      dcol.set([1, 1, 1], i * 3);
+      dstar.set([10 + dr() * 14, 0.035 + dr() * 0.075, 0, dr() * 40], i * 4);
+    }
+    const dustGeo = new THREE.BufferGeometry();
+    dustGeo.setAttribute('position', new THREE.BufferAttribute(dpos, 3));
+    dustGeo.setAttribute('aColor', new THREE.BufferAttribute(dcol, 3));
+    dustGeo.setAttribute('aStar', new THREE.BufferAttribute(dstar, 4));
 
-        const wideView = (t) => {
-            const d = dist0 * fit;
-            const az = az0 + 0.0045 * t;
-            const el = el0 + 0.05 * Math.sin(t * 0.037 + bob);
-            return {
-                pos: [d * Math.cos(el) * Math.cos(az), d * Math.sin(el), d * Math.cos(el) * Math.sin(az)],
-                look: [Math.sin(az) * offX * fit, offY * fit, -Math.cos(az) * offX * fit],
-            };
-        };
+    // ---- Background starfield: a far, loose shell, so it parallaxes gently -------------
+    const bn = tier.bg;
+    const bpos = new Float32Array(bn * 3), bcol = new Float32Array(bn * 3), bstar = new Float32Array(bn * 4);
+    const br = mulberry32(hash(seed, 'background'));
+    for (let i = 0; i < bn; i++) {
+      const rad = 45 + Math.sqrt(br()) * 110;
+      const th = br() * TAU, ph = Math.acos(2 * br() - 1);
+      bpos.set([rad * Math.sin(ph) * Math.cos(th), rad * Math.cos(ph), rad * Math.sin(ph) * Math.sin(th)], i * 3);
+      tempColor(2800 + Math.pow(br(), 1.8) * 12000, bcol, i * 3);
+      bstar.set([(7 + br() * 5) * (0.6 + br() * 0.6), 0.07 + Math.pow(br(), 6) * 0.62, 0, br()], i * 4);
+    }
+    const bgGeo = new THREE.BufferGeometry();
+    bgGeo.setAttribute('position', new THREE.BufferAttribute(bpos, 3));
+    bgGeo.setAttribute('aColor', new THREE.BufferAttribute(bcol, 3));
+    bgGeo.setAttribute('aStar', new THREE.BufferAttribute(bstar, 4));
 
-        // Where the camera and its aim are at scene time t. One flight per period:
-        // wide, an eased approach, a slow drifting hold close to a star or nebula, an eased return, wide.
-        const view = (t) => {
-            const wide = wideView(reduced ? 0 : t);
-            const cy = Math.floor(t / FLIGHT.period);
-            const u = t - cy * FLIGHT.period;
-            const F = FLIGHT;
-            let k = 0;
-            let hold = 0;
-            if (u >= F.start && u < F.arrive) k = smoother((u - F.start) / (F.arrive - F.start));
-            else if (u >= F.arrive && u < F.leave) {
-                k = 1;
-                hold = smoother((u - F.arrive) / (F.leave - F.arrive));
-            } else if (u >= F.leave && u < F.end) k = 1 - smoother((u - F.leave) / (F.end - F.leave));
-            if (k <= 0) return { pos: wide.pos, look: wide.look };
+    // ---- Materials and objects --------------------------------------------------------
+    const pointUniforms = (scale) => ({
+      uScale: { value: scale }, uInt: { value: 1 }, uCap: { value: 34 }, uNear: { value: 0.5 },
+      uTime: { value: 0 }, uShearAmp: { value: 0 }, uShearW: { value: 0 },
+    });
+    const additive = { transparent: true, depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending };
+    const starMat = new THREE.ShaderMaterial({ uniforms: pointUniforms(REF_DIST), vertexShader: POINT_VERT, fragmentShader: STAR_FRAG, ...additive });
+    const bgMat = new THREE.ShaderMaterial({ uniforms: pointUniforms(REF_DIST), vertexShader: POINT_VERT, fragmentShader: STAR_FRAG, ...additive });
+    const nebulaMat = new THREE.ShaderMaterial({ uniforms: pointUniforms(REF_DIST), vertexShader: POINT_VERT, fragmentShader: NEBULA_FRAG, ...additive });
+    const dustMat = new THREE.ShaderMaterial({
+      uniforms: pointUniforms(REF_DIST), vertexShader: POINT_VERT, fragmentShader: DUST_FRAG,
+      transparent: true, depthTest: false, depthWrite: false,
+      blending: THREE.CustomBlending, blendSrc: THREE.ZeroFactor, blendDst: THREE.SrcColorFactor, blendEquation: THREE.AddEquation,
+    });
+    const quad = new THREE.PlaneGeometry(2, 2);
+    const glowMat = new THREE.ShaderMaterial({
+      uniforms: { uSize: { value: 1 }, uColor: { value: new THREE.Color(1, 0.8, 0.55) }, uInt: { value: 1 } },
+      vertexShader: GLOW_VERT, fragmentShader: GLOW_FRAG, ...additive,
+    });
+    const glowMat2 = glowMat.clone();
+    const core = new THREE.Mesh(quad, glowMat);
+    const halo = new THREE.Mesh(quad, glowMat2);
+    const bgMatQuad = new THREE.ShaderMaterial({
+      uniforms: { uAspect: { value: 16 / 9 } }, vertexShader: BG_VERT, fragmentShader: BG_FRAG, depthTest: false, depthWrite: false,
+    });
+    const backdrop = new THREE.Mesh(quad, bgMatQuad);
 
-            const list = targets;
-            const tg = list[((cy + targetOffset) % list.length + list.length) % list.length];
-            const fp = flightParams(cy);
-            const stream = tg.kind === 1 ? STREAM : 0;
-            const angT = tg.th + spin * (pattern + stream / (tg.r + 1.5)) * t;
-            const tp = [tg.r * Math.cos(angT), tg.y, tg.r * Math.sin(angT)];
-            const d = fp.d * (1 + 0.1 * (1 - hold));
-            const azC = angT + fp.az + fp.sway * hold;
-            const cp = [
-                tp[0] + d * Math.cos(fp.el) * Math.cos(azC),
-                tp[1] + d * Math.sin(fp.el),
-                tp[2] + d * Math.cos(fp.el) * Math.sin(azC),
-            ];
-            const m = fp.lookMix;
-            let lookC;
-            if (fp.mode === 0) lookC = [tp[0] * (1 - m), tp[1] + 0.05, tp[2] * (1 - m)];
-            else if (fp.mode === 1) lookC = [tp[0] * (1 - 0.3 * m), tp[1] + 0.04, tp[2] * (1 - 0.3 * m)];
-            else lookC = [tp[0] * (1 + 0.5 * m), tp[1], tp[2] * (1 + 0.5 * m)];
+    starMat.uniforms.uCap.value = 2.8; bgMat.uniforms.uCap.value = 3; dustMat.uniforms.uCap.value = 46; nebulaMat.uniforms.uCap.value = 60;
+    nebulaMat.uniforms.uNear.value = 2.6; dustMat.uniforms.uNear.value = 1.4; bgMat.uniforms.uNear.value = 2;
+    scene.add(backdrop);
+    const bgStars = new THREE.Points(bgGeo, bgMat);
+    galaxy.add(core, halo);
+    const starsObj = new THREE.Points(starGeo, starMat);
+    const nebulaObj = new THREE.Points(nebulaGeo, nebulaMat);
+    const dustObj = new THREE.Points(dustGeo, dustMat);
+    galaxy.add(starsObj, nebulaObj, dustObj);
+    for (const o of [backdrop, bgStars, core, halo, starsObj, nebulaObj, dustObj]) { o.frustumCulled = false; }
+    backdrop.renderOrder = -10; bgStars.renderOrder = -5; halo.renderOrder = 0; core.renderOrder = 1;
+    nebulaObj.renderOrder = 2; starsObj.renderOrder = 3; dustObj.renderOrder = 4;
 
-            // curved approach: a quadratic arc lifted off the straight line
-            const P0 = wide.pos, P1 = cp;
-            const lift = 3.0 * fit;
-            const C = [(P0[0] + P1[0]) / 2, (P0[1] + P1[1]) / 2 + lift, (P0[2] + P1[2]) / 2];
-            const a = 1 - k;
-            const pos = [
-                a * a * P0[0] + 2 * k * a * C[0] + k * k * P1[0],
-                a * a * P0[1] + 2 * k * a * C[1] + k * k * P1[1],
-                a * a * P0[2] + 2 * k * a * C[2] + k * k * P1[2],
-            ];
-            return { pos, look: mix3(wide.look, lookC, smoother(k)) };
-        };
+    // ---- Camera: a slow look from above the rim, and now and then a flight out to a knot ---------
+    const T1 = 8, T2 = 30, T3 = 40, T4 = 60, CYCLE = 72;
+    const tmpA = new THREE.Vector3(), tmpB = new THREE.Vector3(), tmpC = new THREE.Vector3();
+    const knotLocal = (k) => tmpA.set(k.x, k.y, 0);
+    const toWorld = (v, out) => out.copy(v).applyMatrix4(galaxy.matrixWorld);
 
-        const frame = (now) => {
-            handle = 0;
-            const t = (now / 1000) * timeScale;
-            const v = view(t);
-            vPos.set(v.pos[0], v.pos[1], v.pos[2]);
-            vLook.set(v.look[0], v.look[1], v.look[2]);
-            camera.position.copy(vPos);
-            camera.up.set(0, 1, 0);
-            camera.lookAt(vLook);
-            camera.updateMatrixWorld();
-            for (const o of built.objects) {
-                if (o.material.uniforms.uTime) o.material.uniforms.uTime.value = t;
-            }
-            renderer.render(scene, camera);
-            if (started) handle = ctx.clock.requestFrame(frame);
-        };
+    function homePose(t, aspect, outPos, outLook) {
+      const d = REF_DIST * home.dist * (1 + 0.02 * Math.sin(t * 0.021)) * Math.pow(Math.min(4.2, Math.max(1, 1.78 / aspect)), 0.6);
+      const az = home.az + 0.06 * Math.sin(t * 0.045) + t * 0.004;
+      const el = home.el + 0.05 * Math.sin(t * 0.031 + 1.3);
+      void d;
+      outPos.set(Math.sin(az) * Math.cos(el), Math.sin(el), Math.cos(az) * Math.cos(el)).multiplyScalar(d);
+      outLook.set(0, 0, 0);
+    }
+    // Where the flight goes, in the galaxy's own (unspun) frame: out from the place, a little above the disc.
+    function targetLocal(cycle, out) {
+      const f = mulberry32((hash(seed, 'flight-target') + cycle * 7919) >>> 0);
+      const useHero = cycle % 3 === 2 && heroes.length > 0;
+      const p = useHero ? heroes[Math.floor(f() * heroes.length)] : knots[Math.floor(f() * knots.length)];
+      const r = Math.hypot(p.x, p.y) || 1;
+      const ex = p.x / r, ey = p.y / r;
+      const back = useHero ? 2.4 : 3.6 + f() * 0.7;
+      const side = (f() - 0.5) * (useHero ? 0.8 : 2.2);
+      out.set(p.x + ex * back - ey * side, p.y + ey * back + ex * side, (useHero ? 1.1 : 1.6) + f() * 0.4);
+      return useHero ? 0 : p;
+    }
+    const targetPos = new THREE.Vector3(), targetLocalVec = new THREE.Vector3(), homePos = new THREE.Vector3(), homeLook = new THREE.Vector3();
 
-        vPos.set(0, 0, 0);
-        camera.position.set(17, 10, 0);
-        camera.lookAt(0, 0, 0);
-        camera.updateMatrixWorld();
-        renderer.compile(scene, camera);
+    const nearPos = new THREE.Vector3(), standPos = new THREE.Vector3(), knotWorld = new THREE.Vector3(), dwell = new THREE.Vector3();
 
-        const instance = {
-            start() {
-                if (handle) return;
-                started = true;
-                handle = ctx.clock.requestFrame(frame);
-            },
-            stop() {
-                started = false;
-                if (handle) ctx.clock.cancelFrame(handle);
-                handle = 0;
-            },
-            resize(w, h) {
-                width = w; height = h;
-                aspect = w / Math.max(1, h);
-                fit = aspect < 1.6 ? Math.pow(1.6 / Math.max(0.3, aspect), 0.85) : 1;
-                camera.aspect = aspect;
-                camera.updateProjectionMatrix();
-                renderer.setSize(w, h, false);
-                setScale();
-            },
-            renderAt(seconds) {
-                const keep = started;
-                started = false;
-                frame(seconds * 1000);
-                started = keep;
-            },
-            stats() {
-                return Object.assign({ quality: ctx.quality, tier: TIERS[ctx.quality] ? ctx.quality : 'medium', arms: built.params.uArms, twist: built.params.uTwist, spin, timeScale }, built.counts);
-            },
-            dispose() {
-                instance.stop();
-                for (const o of built.objects) {
-                    o.geometry.dispose();
-                    o.material.dispose();
-                }
-                scene.clear();
-                renderer.dispose();
-            },
-        };
-        return instance;
-    },
+    function pose(t, aspect) {
+      galaxy.rotation.z = (TAU / spinPeriod) * t;
+      scene.updateMatrixWorld();
+      homePose(t, aspect, homePos, homeLook);
+      camera.position.copy(homePos);
+      camera.lookAt(homeLook, up);
+      const cycle = Math.floor(t / CYCLE);
+      const s = t - cycle * CYCLE;
+      if (s < T1 || s > T4 + 12) return;
+      const k = targetLocal(cycle, targetLocalVec);
+      // Spin the stand point and the place it watches with the pattern, then take them into the world.
+      const cs = Math.cos(galaxy.rotation.z), sn = Math.sin(galaxy.rotation.z);
+      toWorld(tmpB.set(targetLocalVec.x * cs - targetLocalVec.y * sn, targetLocalVec.x * sn + targetLocalVec.y * cs, targetLocalVec.z), standPos);
+      toWorld(knotLocal(k), tmpB);
+      knotWorld.copy(tmpB);
+      nearPos.copy(standPos);
+      let w, lookBlend, lift = 0;
+      if (s < T2) {
+        w = smooth((s - T1) / (T2 - T1)); lookBlend = smooth((s - T1 + 3) / (T2 - T1)); lift = Math.sin(Math.PI * w);
+      } else if (s < T3) {
+        w = 1; lookBlend = 1;
+        dwell.subVectors(knotWorld, homePos).normalize();
+        nearPos.addScaledVector(dwell, 0.5 * smooth((s - T2) / (T3 - T2)));
+      } else {
+        w = 1 - smooth((s - T3) / (T4 - T3)); lookBlend = 1 - smooth((s - T3 - 3) / (T4 - T3)); lift = Math.sin(Math.PI * w);
+      }
+      camera.position.lerpVectors(homePos, nearPos, w);
+      camera.position.y += 0.9 * lift;
+      // Watch the place as it comes near, with the core kept in frame just past it.
+      tmpC.lerpVectors(knotWorld, homeLook, 0.22);
+      look.lerpVectors(homeLook, tmpC, lookBlend);
+      camera.lookAt(look, up);
+    }
+
+    // ---- Frame loop ---------------------------------------------------------------------
+    let aspect = 16 / 9;
+    const applyView = () => {
+      const h = renderer.domElement.height || 1;
+      const px = h / REF_H;
+      const k = Math.min(1.6, Math.max(0.3, px * px));
+      // A tall screen stands further back to fit the disc in, so its smaller sprites get a little more light.
+      const reach = Math.pow(Math.min(4.2, Math.max(1, 1.78 / aspect)), 0.35);
+      for (const m of [starMat, bgMat, nebulaMat, dustMat]) { m.uniforms.uInt.value = reach / k; }
+      starMat.uniforms.uScale.value = REF_DIST * px;
+      nebulaMat.uniforms.uScale.value = REF_DIST * px * 0.55;
+      dustMat.uniforms.uScale.value = REF_DIST * px * 0.9;
+      bgMat.uniforms.uScale.value = REF_DIST * px * 1.1;
+      glowMat.uniforms.uInt.value = 0.24 / k;
+      glowMat2.uniforms.uInt.value = 0.07 / k;
+      bgMatQuad.uniforms.uAspect.value = aspect;
+    };
+    let handle = 0;
+    let t = 0;
+    const draw = (now) => {
+      t = (now / 1000) * speed;
+      // The pattern turns as one; stars nearer the middle swing further around it, so the arms never wind up.
+      starMat.uniforms.uTime.value = t;
+      starMat.uniforms.uShearAmp.value = 0.5;
+      starMat.uniforms.uShearW.value = TAU / 190;
+      pose(t, aspect);
+      renderer.render(scene, camera);
+    };
+    const frame = (now) => {
+      draw(now);
+      handle = clock.requestFrame(frame);
+    };
+
+    up.set(Math.sin(roll), Math.cos(roll), 0);
+    const coreSize = bulge * 2.4;
+    glowMat.uniforms.uSize.value = coreSize;
+    glowMat2.uniforms.uSize.value = coreSize * 3.1;
+    glowMat2.uniforms.uColor.value.setRGB(0.55, 0.62, 1);
+    applyView();
+
+    try { await renderer.compileAsync(scene, camera); } catch { /* the first frame compiles instead */ }
+
+    return {
+      start() { if (!handle) handle = clock.requestFrame(frame); },
+      stop() { clock.cancelFrame(handle); handle = 0; },
+      resize(w, h) {
+        renderer.setSize(w, h, false);
+        aspect = w / Math.max(1, h);
+        camera.aspect = aspect;
+        camera.updateProjectionMatrix();
+        applyView();
+        draw(clock.now());
+      },
+      renderAt(seconds) { draw(seconds * 1000); },
+      stats() {
+        return { stars: n, nebula: nn, dust: dn, background: bn, arms, twist, bulge, quality: ctx.quality, reducedMotion: ctx.reducedMotion };
+      },
+      dispose() {
+        for (const geo of [starGeo, nebulaGeo, dustGeo, bgGeo, quad]) geo.dispose();
+        for (const m of [starMat, bgMat, nebulaMat, dustMat, glowMat, glowMat2, bgMatQuad]) m.dispose();
+        scene.clear();
+        renderer.dispose();
+      },
+    };
+  },
 };

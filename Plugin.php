@@ -5,7 +5,7 @@ use Kanboard\Core\Plugin\Base;
 
 class Plugin extends Base
 {
-    /** Seats of the 2026-12-22 trial: folder => [name, plays in rotation]. The judges gave the ones left out under 60. */
+    /** Seats of the Eval v2 run: folder => [name, plays in rotation]. The judges gave the ones left out under 60. */
     private const ENTRIES = [
         'astra' => ['Astra', true],
         'fable' => ['Fable', true],
@@ -26,7 +26,7 @@ class Plugin extends Base
                 'thumbnail' => 'plugins/LullGalaxy/Assets/img/thumb.png',
                 'spec' => 'plugins/LullGalaxy/spec.json',
                 'meta' => 'plugins/LullGalaxy/meta.json',
-                'rotation' => true,
+                'rotation' => false,
             ] + $shared];
             foreach (self::ENTRIES as $seat => [$name, $rotation]) {
                 $dir = 'plugins/LullGalaxy/entries/'.$seat;

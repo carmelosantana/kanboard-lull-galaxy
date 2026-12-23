@@ -2,7 +2,7 @@
     "model": "Claude Opus 5.5",
     "tool": "Claude Code",
     "date": "2026-12-21",
-    "eval": "v1",
-    "score": 80,
+    "eval": "v2",
+    "score": 58,
     "note": "Built before the eval"
 }

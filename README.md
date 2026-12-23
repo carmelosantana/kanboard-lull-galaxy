@@ -13,7 +13,7 @@ a nebula, lingers, and pulls back out.
 
 The plugin holds one galaxy per AI model, all built from the same brief. This page describes the first one,
 **Galaxy (Opus)**. The others live in `entries/`, each as the exact file blind judges scored in Lull's eval.
-GLM and Muse scored under 60, so they play in rotation only as a favorite.
+Opus, GLM and Muse scored under 60, so they play in rotation only as favorites.
 
 ## Install
 
